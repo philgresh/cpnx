@@ -20,7 +20,7 @@ authority on order), but it means the equivalence tests are blind to ordering bu
 the index and only bite when the index returns the wrong *set* — a short read, or one
 omitting an eligible token. The maintenance tests are what actually pin index behaviour;
 mutation-testing the index fails them and none of the equivalence tests: making
-`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails 18 tests (#93 §2).
+`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails 14 tests (#93 §2).
 Both groups are needed, for different reasons.
 """
 
@@ -220,8 +220,8 @@ class TestKeyIndexMaintenance:
             place.deposit(Token(payload={"p": p}))
         place.retrieve(1)  # removes the FIFO head (p=3), and its index entry with it
 
+        assert len(place._store.key_index(1)) == 3, "checked before any read, which repairs"
         assert [t.payload["p"] for t in place.peek_by_key(1, 4)] == [0, 1, 2]
-        assert len(place._store.key_index(1)) == 3
 
     def test_reads_are_non_destructive(self):
         place = Place("p")
@@ -983,3 +983,78 @@ class TestSortedKeyIndexReviewFixes:
         assert index._bad_seq is not None
         place.retrieve_all()
         assert index._bad_seq is None
+
+
+class Prio:
+    """A key type with ``__lt__`` but no ``__eq__``: its ties compare by identity, so never reach ``seq``."""
+
+    __slots__ = ("v",)
+
+    def __init__(self, v):
+        self.v = v
+
+    def __lt__(self, other):
+        return self.v < other.v
+
+
+class TestTiesWithoutEq:
+    """Equal keys of a type with no ``__eq__`` stay in deposit order and remove without a full scan."""
+
+    @staticmethod
+    def _place(monkeypatch, n, prio_of):
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 4)
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        tokens = [Token(payload={"k": Prio(prio_of(i)), "i": i}) for i in range(n)]
+        for token in tokens:
+            place.deposit(token)
+        return place, tokens
+
+    def test_ties_across_sublists_read_in_deposit_order(self, monkeypatch):
+        place, tokens = self._place(monkeypatch, 40, lambda i: 0)
+        assert len(place._store.key_index(1)._entries._lists) > 3
+        assert place.peek_by_key(1, 40) == tokens == sorted(tokens, key=lambda t: t.payload["k"])
+
+    def test_mixed_ties_read_as_sorted_does(self, monkeypatch):
+        rng = random.Random(5)
+        place, tokens = self._place(monkeypatch, 60, lambda i: rng.randrange(3))
+        assert place.peek_by_key(1, 60) == sorted(tokens, key=lambda t: t.payload["k"])
+
+    def test_tied_removals_never_fall_back_to_the_full_scan(self, monkeypatch):
+        place, tokens = self._place(monkeypatch, 40, lambda i: i % 3)
+        misses: list[object] = []
+        real = places_module._SortedEntries._scan_ties
+
+        def spy(self, entry, at, i):
+            found = real(self, entry, at, i)
+            if found is None:
+                misses.append(entry)
+            return found
+
+        monkeypatch.setattr(places_module._SortedEntries, "_scan_ties", spy)
+        rng = random.Random(1)
+        live = list(tokens)
+        place.retrieve(5)  # FIFO head first
+        del live[:5]
+        while live:
+            place.retrieve_specific([live.pop(rng.randrange(len(live)))])
+            assert place.peek_by_key(1, len(live) + 1) == sorted(live, key=lambda t: t.payload["k"])
+        assert misses == []
+        assert len(place._store.key_index(1)) == 0
+
+
+class TestPartialDrainKeepsTheIndexExact:
+    def test_a_whole_drain_that_raises_leaves_one_entry_per_ready_token(self):
+        """Checked without a read first: reads repair dead entries, which would hide a leak."""
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        twice = Token(payload={"p": 5})
+        for token in (Token(payload={"p": 3}), twice, twice, Token(payload={"p": 1}), Token(payload={"p": 2})):
+            place.deposit(token)
+        with pytest.raises(KeyError):
+            place.retrieve_all()
+        store = place._store
+        index = store.key_index(1)
+        assert store._ready, "the drain must stop partway for this to mean anything"
+        assert len(index) == len(store._ready)
+        assert set(index._entry_of) == set(store._ready) == {seq for _, seq in index._entries}

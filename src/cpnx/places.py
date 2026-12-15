@@ -53,8 +53,14 @@ class _SortedEntries:
 
     An insert compares entries only before it changes anything, so one whose key cannot be
     compared raises and leaves the sequence as it was. Every comparison is ``<``, as in
-    `heapq`, `bisect` and `sorted`, so a key type that defines only ``__lt__`` (or defines
-    ``__gt__`` inconsistently with it) orders exactly as the per-firing sort orders it.
+    `heapq`, `bisect` and `sorted`, and an insert goes after every entry it does not sort
+    below. So entries that compare equal stay in insertion order, across sublists too, even
+    when their tie never reaches ``seq``: a key type with ``__lt__`` but no ``__eq__``
+    compares its tuples by key alone.
+
+    Keys need a total order for removal to be fast. A key that orders inconsistently (NaN,
+    or a type whose ``<`` is not a total order) still works, but removing it can fall back
+    to a scan of the whole sequence, under the place lock.
     """
 
     __slots__ = ("_lists", "_maxes", "_len")
@@ -80,9 +86,9 @@ class _SortedEntries:
             maxes.append(entry)
         else:
             last = len(maxes) - 1
-            at = min(bisect.bisect_left(maxes, entry), last) if last else 0
+            at = min(bisect.bisect_right(maxes, entry), last) if last else 0
             sub = self._lists[at]
-            if maxes[at] < entry:  # past every entry: `at` is the last sublist
+            if not entry < maxes[at]:  # not below any entry: `at` is the last sublist
                 sub.append(entry)
                 maxes[at] = entry
             else:
@@ -111,21 +117,45 @@ class _SortedEntries:
             self._maxes[at] = sub[-1]
 
     def _bisect(self, entry: _KeyEntry) -> tuple[int, int]:
-        """Return where bisection places *entry*: ``(sublist, index)``. May raise on a bad key."""
+        """Return where bisection places *entry*: ``(sublist, index)``. May raise on a bad key.
+
+        That is the first entry *entry* does not sort above, which is *entry* itself unless
+        entries before it compare equal to it.
+        """
         at = bisect.bisect_left(self._maxes, entry) if len(self._maxes) > 1 else 0
         return at, bisect.bisect_left(self._lists[at], entry)
+
+    def _scan_ties(self, entry: _KeyEntry, at: int, i: int) -> tuple[int, int] | None:
+        """Find *entry* by identity among the entries from ``(at, i)`` on that it does not sort below.
+
+        Those are the entries that compare equal to it, which bisection cannot tell apart: a
+        key type with no ``__eq__`` never reaches ``seq``. ``None`` if *entry* is not among them.
+        """
+        lists = self._lists
+        while at < len(lists):
+            sub = lists[at]
+            for j in range(i, len(sub)):
+                held = sub[j]
+                if held is entry:
+                    return at, j
+                if entry < held:
+                    return None
+            at, i = at + 1, 0
+        return None
 
     def _locate(self, entry: _KeyEntry) -> tuple[int, int]:
         """Return ``(sublist, index)`` of *entry*, found by bisection or else by a scan.
 
-        Bisection finds it when its key orders consistently (every certified plain key). A key
-        that does not, such as NaN, can mislead bisection or make it compare incomparable
-        entries and raise, so the scan by identity backs it up in both cases.
+        Bisection lands on *entry* when its key orders consistently (every certified plain
+        key), or at the start of a run of entries that compare equal to it, which
+        `_scan_ties` walks. A key that orders inconsistently, such as NaN, can mislead
+        bisection or make it compare incomparable entries and raise, so a scan of every entry
+        by identity backs both up.
         """
         try:
-            at, i = self._bisect(entry)
-            if self._lists[at][i] is entry:
-                return at, i
+            found = self._scan_ties(entry, *self._bisect(entry))
+            if found is not None:
+                return found
         except Exception:  # a misleading key: fall through to the scan below
             pass
         for at, sub in enumerate(self._lists):
@@ -282,10 +312,10 @@ class _KeyIndex:
         The walk changes nothing, so a rejected token costs one step and an exception out of
         *predicate* leaves the index intact for the fallback path to re-derive.
 
-        Every removal path deletes a token's entry, so an entry whose seq is not in *ready*
-        should not exist. It can, though, if a removal raised partway (`take_available` on a
-        token deposited twice), so the walk skips such an entry and deletes it afterwards,
-        rather than raising `KeyError` on every later read.
+        Every removal path deletes a token's entry, even one that raises partway (see
+        `_TokenStore.take_available`), so an entry whose seq is not in *ready* should never
+        exist. As a safeguard, the walk skips any such entry and deletes it afterwards, rather
+        than raising `KeyError` on every later read.
         """
         if self.disabled:
             return None
@@ -1047,13 +1077,18 @@ class _TokenStore:
         taken: list[Token] = []
         ready_pairs = list(itertools.islice(self._ready.items(), k))
         whole = len(ready_pairs) == len(self._ready)  # every ready token goes: clear, not delete
-        for seq, token in ready_pairs:
-            del self._ready[seq]
-            if not whole:
-                self._unkey(seq)  # before anything below that can raise, to stay in step
-            del self._seq_of[id(token)]
-            taken.append(token)
-            self._unjoin(seq, token)
+        try:
+            for seq, token in ready_pairs:
+                del self._ready[seq]
+                if not whole:
+                    self._unkey(seq)  # before anything below that can raise, to stay in step
+                del self._seq_of[id(token)]  # raises for a token object deposited twice
+                taken.append(token)
+                self._unjoin(seq, token)
+        except BaseException:
+            if whole:  # some ready tokens stay: delete the entries of those that left
+                self._unkey_gone(ready_pairs)
+            raise
         if whole:
             self._clear_key_indexes()
         remaining = k - len(taken)
@@ -1067,6 +1102,12 @@ class _TokenStore:
             self._reset_if_untimed()
         self._reenable_join_indexes_if_empty()
         return taken
+
+    def _unkey_gone(self, pairs: list[tuple[int, Token]]) -> None:
+        """Delete the key entry of each of *pairs* (seq, token) that is no longer ready."""
+        for seq, _ in pairs:
+            if seq not in self._ready:
+                self._unkey(seq)
 
     def _clear_key_indexes(self) -> None:
         """Empty every key index, for a store that has just lost all of its ready tokens."""
