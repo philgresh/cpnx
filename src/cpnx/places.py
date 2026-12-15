@@ -100,7 +100,11 @@ class _KeyIndex:
         self._bad_seq: int | None = None
 
     def clear(self) -> None:
-        """Discard every entry, for a store that has just dropped all of its tokens."""
+        """Discard every entry, for a store whose ready set has just become empty.
+
+        Every entry is stale then. The store may still hold timed tokens, which the index
+        never covers.
+        """
         self._heap.clear()
         self._bad_seq = None
 
@@ -128,7 +132,7 @@ class _KeyIndex:
         were never compared before, so incomparable keys can surface here even though every
         push succeeded; that disables the index, as it would on a push, and the deposit does
         not raise. The engine notices a disabled index the next time a keyed read declines
-        (`PetriNet._materialize_pool`) and re-arms it once selection succeeds, as for any
+        (`PetriNet._read_key_index`) and re-arms it once selection succeeds, as for any
         other keying failure.
         """
         if self.disabled or not _is_bloated(len(self._heap), len(ready)):
@@ -189,6 +193,12 @@ class _KeyIndex:
 
         Entries popped during the scan are pushed back in a ``finally``, so an exception
         out of *predicate* leaves the heap intact for the fallback path to re-derive.
+
+        Popping and pushing back compare entries that no push compared: a push compares a
+        new entry only with its ancestors, so two incomparable keys can both be indexed as
+        siblings. When a comparison raises here, the index disables itself and this returns
+        ``None``, as a push does, so the caller falls back instead of raising. Exceptions
+        from *predicate* still propagate.
         """
         if self.disabled:
             return None
@@ -198,7 +208,9 @@ class _KeyIndex:
         found: list[Token] = []
         try:
             while self._heap and len(found) < k:
-                entry = heapq.heappop(self._heap)
+                entry = self._pop()
+                if entry is None:
+                    return None  # two keys failed to compare; the index disabled itself
                 token = ready.get(entry[1])
                 if token is None:
                     continue  # stale: the token left the ready set — drop the entry for good
@@ -206,9 +218,26 @@ class _KeyIndex:
                 if predicate is None or predicate(token):
                     found.append(token)
         finally:
-            for entry in popped:
+            self._push_back(popped)
+        return None if self.disabled else found
+
+    def _pop(self) -> tuple[object, int] | None:
+        """Pop the least entry, or disable the index and return ``None`` if two keys fail to compare."""
+        try:
+            return heapq.heappop(self._heap)
+        except Exception:
+            self.disable()
+            return None
+
+    def _push_back(self, entries: list[tuple[object, int]]) -> None:
+        """Restore entries `peek_ordered` popped; disable the index if two keys fail to compare."""
+        if self.disabled:
+            return
+        try:
+            for entry in entries:
                 heapq.heappush(self._heap, entry)
-        return found
+        except Exception:
+            self.disable()
 
 
 _JoinEntry = tuple[int, float, int]

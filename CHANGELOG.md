@@ -19,7 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   amortized O(1) per deposit, and the heap is emptied whenever the place runs out of ready
   tokens. Keyed reads keep their `(key, seq)` order. A compaction can meet two incomparable
   keys that no push compared; the index then disables itself, as on a push, and the engine
-  now re-arms an index it finds disabled even when no selection fault reported it. The timed heaps had the same leak in a
+  now re-arms an index it finds disabled even when no selection fault reported it.
+
+- **A keyed read that meets two incomparable keys falls back instead of raising.** A push
+  compares a new key-index entry only with its ancestors, so two keys that cannot be compared,
+  such as `(1, None)` and `(1, 2.0)`, could both be indexed as siblings. The next keyed read
+  that brought them together raised `TypeError` out of `step()`, `run()` or
+  `drive_to_quiescence()`, skipping `on_error` and the fallback path. A typical trigger is a
+  `key` of `(priority, deadline)` with a `filter` of `deadline is not None` and one token
+  waiting without a deadline. The index now disables itself, as it does when a push fails, and
+  the arc falls back to its per-firing sort, which the filter keeps clear of that token. Over
+  150 random streams of that shape, 32 raised before this change and none do now. The timed heaps had the same leak in a
   place that always holds some timed token and loses them through `retrieve_specific` (100,000
   entries over 100 live tokens after 100,000 steps); a timed deposit now compacts them under
   the same bound. Measured with the new `benchmarks/bench_rush_rail.py`, on a new opt-in cafe

@@ -2104,8 +2104,9 @@ class PetriNet:
         self._selection_faulted: dict[tuple[str, str], frozenset[str]] = {}
         #: ``id(InputArc)`` for arcs whose place key-index disabled itself, recorded on a
         #: *reported* selection fault or when a keyed read finds the index disabled with no
-        #: fault to report (`_materialize_pool`). The engine re-arms the index (`Place.rearm_key_index`) the next
-        #: time selection succeeds for the arc and discards it here, so the fast path recovers
+        #: fault to report (`_read_key_index`). The engine re-arms the index
+        #: (`Place.rearm_key_index`) the next time selection succeeds for the arc and
+        #: discards it here, so the fast path recovers
         #: once the offending token is gone rather than staying disabled for the life of the
         #: net (issue #34). Empty for a net whose keys never raise, so the healthy path pays
         #: only a set-membership test.

@@ -206,8 +206,9 @@ class TestLazyHeapCleanup:
                 store.earliest_cooling_after(float(step))
             assert len(store._matured) + len(store._cooling) <= bound
 
-        # Amortized O(1): at least `live + _STALE_ENTRY_SLACK` deposits pass between rebuilds.
-        assert 0 < rebuilds <= 20_000 // 100
+        # Amortized O(1): about `live + _STALE_ENTRY_SLACK` deposits pass between rebuilds. The
+        # ceiling allows 10% over that, so compacting without the slack fails too.
+        assert 0 < rebuilds <= 20_000 // (100 + places_module._STALE_ENTRY_SLACK) * 11 // 10
 
         # Compaction keeps each live entry in its own heap, so reads keep `(available_at, seq)` order.
         expected = sorted(live, key=lambda t: t.available_at)
