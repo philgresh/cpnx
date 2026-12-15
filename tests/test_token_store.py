@@ -480,7 +480,7 @@ def test_restore_resets_key_index_entries():
         place.retrieve(1)
         place._restore_tokens(snapshot)
     index = place._store.key_index(1)
-    assert len(index._heap) == len(place)
+    assert len(index) == len(place)
     assert [t.payload["prio"] for t in index.peek_ordered(place._store._ready, 3)] == [0, 1, 2]
 
 

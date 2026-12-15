@@ -1,7 +1,8 @@
 """Tests for the persistent per-arc key-index (issue #25, PR 2).
 
-A certified ``InputArc.key`` is served from a ``(key, seq)`` min-heap maintained on the
-place across firings, instead of re-sorting the whole available pool on every firing. The
+A certified ``InputArc.key`` is served from a ``(key, seq)``-sorted index maintained on the
+place across firings (a min-heap until #93 §2 made it a sorted sequence with eager
+deletion), instead of re-sorting the whole available pool on every firing. The
 index is a **pure optimisation**: every read can decline, and the engine then computes the
 same answer the slow way. So the tests come in three groups:
 
@@ -9,20 +10,22 @@ same answer the slow way. So the tests come in three groups:
   consumption order, including under key ties and filters;
 - *decline* — every condition that must fall back actually does (timed tokens, uncertified
   callables, a broken key), and the net still behaves exactly as PR 1 specified;
-- *maintenance* — the heap tracks deposits, removals, and post-construction key
-  reassignment without leaking stale entries or serving them.
+- *maintenance* — the index tracks deposits, removals, and post-construction key
+  reassignment, holding exactly the ready tokens and never serving a stale one.
 
 Note on what each group can actually catch. `_order_available` re-sorts whatever pool it is
 given, so a *mis-ordered* index read is invisible end-to-end — the sort simply puts it back.
 That is a real safety property (the index can only ever be a selection hint, never the
 authority on order), but it means the equivalence tests are blind to ordering bugs inside
-the heap and only bite when the index returns the wrong *set* — a short read, or one
-omitting an eligible token. The maintenance tests are what actually pin heap behaviour;
+the index and only bite when the index returns the wrong *set* — a short read, or one
+omitting an eligible token. The maintenance tests are what actually pin index behaviour;
 mutation-testing the index (reversing the order, rotating the selection, defeating the
 staleness check) fails 6-8 of them and none of the equivalence tests. Both groups are
 needed, for different reasons.
 """
 
+import math
+import random
 import time
 
 import pytest
@@ -98,7 +101,7 @@ class TestKeyIndexEquivalence:
     def test_index_and_sort_agree_exactly(self, kwargs, monkeypatch):
         """Indexed and non-indexed drains consume the same tokens in the same order.
 
-        The tie cases matter most: `(key, seq)` heap order has to reproduce the *stable*
+        The tie cases matter most: `(key, seq)` index order has to reproduce the *stable*
         ascending sort PR 1 documented, or a keyed drain stops being deterministic.
         """
         with_index = self._drain(120, use_index=True, **kwargs)
@@ -150,7 +153,7 @@ class TestKeyIndexDeclines:
         assert len(place) == 1, "the token is still stored; only the index gave up"
 
     def test_incomparable_keys_disable_the_index_without_breaking_deposit(self):
-        """Mutually incomparable keys surface from the heap comparison, not the callable."""
+        """Mutually incomparable keys surface from the sorted insert, not the callable."""
         place = Place("p")
         place.register_key_index(1, lambda t: t.payload["p"])
         place.deposit(Token(payload={"p": 1}))
@@ -203,16 +206,17 @@ class TestKeyIndexDeclines:
 
 
 class TestKeyIndexMaintenance:
-    """Deposit, removal, back-fill, and key reassignment keep the heap honest."""
+    """Deposit, removal, back-fill, and key reassignment keep the index honest."""
 
-    def test_removal_is_lazily_invalidated(self):
+    def test_removal_deletes_the_entry(self):
         place = Place("p")
         place.register_key_index(1, priority_key)
         for p in (3, 1, 2, 0):
             place.deposit(Token(payload={"p": p}))
-        place.retrieve(1)  # removes the FIFO head (p=3), leaving a stale heap entry
+        place.retrieve(1)  # removes the FIFO head (p=3), and its index entry with it
 
         assert [t.payload["p"] for t in place.peek_by_key(1, 4)] == [0, 1, 2]
+        assert len(place._store.key_index(1)) == 3
 
     def test_reads_are_non_destructive(self):
         place = Place("p")
@@ -263,13 +267,102 @@ class TestKeyIndexMaintenance:
         assert [t.payload["p"] for t in place.peek_by_key(id(arc), 3)] == [2, 1, 0]
 
 
+class TestKeyIndexStaysBounded:
+    """Entries of tokens taken by other drains do not pile up (issue #93 §1).
+
+    Adapted from the regression tests of the heap-compaction fix (PR #94). The min-heap deleted
+    lazily, and a peek dropped only the stale entries above the live ones it read, so a keyed
+    place drained FIFO (or by `retrieve_specific`, or another arc) kept every consumed token's
+    entry forever: 200,000 entries over 100 live tokens after 200k steps. Compaction bounded
+    that at ``2 * len(ready) + 64``; eager deletion keeps the index exactly the size of the
+    ready set, so these assert both.
+    """
+
+    LIVE = 100
+    STEPS = 20_000
+
+    @staticmethod
+    def _bound(peak_live):
+        """The ceiling the compaction fix promised, ``2 * len(ready) + 64``."""
+        return 2 * peak_live + 64
+
+    def _steady_drain(self, *, peek_every_step, drain="fifo"):
+        """Hold ``LIVE`` tokens with random keys, consuming one per deposit; track the peak index size."""
+        rng = random.Random(0)
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        index = place._store.key_index(1)
+        peak = 0
+        for step in range(1, self.STEPS + 1):
+            place.deposit(Token(payload={"k": rng.random()}))
+            if step > self.LIVE:
+                if drain == "fifo":
+                    place.retrieve(1)
+                else:
+                    tokens = list(place._store.iter_insertion_order())
+                    place.retrieve_specific([tokens[rng.randrange(len(tokens))]])
+            if peek_every_step:
+                place.peek_by_key(1, 1)
+            assert len(index) == len(place)
+            peak = max(peak, len(index))
+        return place, index, peak
+
+    @pytest.mark.parametrize("peek_every_step", [False, True], ids=["fifo", "fifo+keyed-peeks"])
+    def test_index_stays_within_a_constant_factor_of_the_place(self, peek_every_step):
+        place, index, peak = self._steady_drain(peek_every_step=peek_every_step)
+        assert len(place) == self.LIVE
+        assert peak <= self._bound(self.LIVE + 1)
+        assert len(index) == self.LIVE
+
+    def test_index_stays_bounded_under_retrieve_specific(self):
+        place, index, peak = self._steady_drain(peek_every_step=False, drain="specific")
+        assert len(place) == self.LIVE
+        assert peak <= self._bound(self.LIVE + 1)
+        assert len(index) == self.LIVE
+
+    def test_keyed_reads_keep_key_seq_order_after_a_long_drain(self):
+        """Every live entry is kept, so reads stay in ascending ``(key, seq)`` order."""
+        place, index, _ = self._steady_drain(peek_every_step=False)
+        expected = sorted(place._store.iter_insertion_order(), key=lambda t: t.payload["k"])
+        assert place.peek_by_key(1, self.LIVE) == expected
+
+    def test_a_long_drain_preserves_insertion_order_within_key_ties(self):
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        live: list[Token] = []
+        for i in range(2_000):
+            token = Token(payload={"p": i % 3, "i": i})
+            place.deposit(token)
+            live.append(token)
+            if len(live) > 30:
+                place.retrieve_specific([live.pop(0)])
+        index = place._store.key_index(1)
+        assert len(index) == len(live)
+
+        expected = sorted(live, key=lambda t: t.payload["p"])  # stable: ties stay in deposit order
+        assert place.peek_by_key(1, len(live)) == expected
+
+    def test_a_disabled_index_is_left_alone(self):
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        place.deposit(Token(payload={}))  # key_fn raises -> the index disables itself
+        index = place._store.key_index(1)
+        assert index.disabled
+        for i in range(500):
+            place.deposit(Token(payload={"k": i}))
+            place.retrieve(1)
+        assert index.disabled
+        assert len(index) == 0
+        assert place.peek_by_key(1, 1) is None
+
+
 class TestKeyIndexRearm:
     """A keying failure disables the index only *until it recovers* (issue #34).
 
     Before #34 a certified `key` that raised even once permanently reverted its arc to the
     per-firing sort for the life of the net — correct, but silently slow. The index now
     re-arms once selection succeeds again, rebuilt at most once per
-    `_KEY_INDEX_REARM_MIN_DEPOSITS` deposits so a flapping key cannot thrash the heap. The
+    `_KEY_INDEX_REARM_MIN_DEPOSITS` deposits so a flapping key cannot thrash the index. The
     observable is `peek_by_key` serving (non-`None`) / `key_index_disabled` flipping back to
     `False` — the *index* is working again, not merely that results are right.
     """
@@ -415,7 +508,7 @@ class TestKeyIndexRearm:
         place = Place("p")
         place.register_key_index(1, priority_key)
         a = Token(payload={"p": 1})
-        b = Token(payload={"p": "x"})  # int vs str: the heap push raises TypeError
+        b = Token(payload={"p": "x"})  # int vs str: the sorted insert raises TypeError
         place.deposit(a)
         place.deposit(b)
         assert place.key_index_disabled(1) is True
@@ -495,3 +588,215 @@ class TestTokenArgCertification:
         """`_key_inline_safe` is what the engine reads to decide indexability."""
         assert InputArc("p", key=priority_key)._key_inline_safe is True
         assert InputArc("p", key=uncertified_key)._key_inline_safe is False
+
+
+class TestSortedKeyIndex:
+    """The sorted, eagerly deleted index (#93 §2).
+
+    The index holds exactly one entry per ready token, in ``(key, seq)`` order, and a read walks
+    it without changing it. `_SORTED_LOAD` is shrunk in most of these tests so that a handful of
+    tokens already spans several sublists of `places._SortedEntries`.
+    """
+
+    @staticmethod
+    def _entries(place, index_id=1):
+        return list(place._store.key_index(index_id)._entries)
+
+    @staticmethod
+    def _expected(place):
+        """The ``(key, seq)`` order the index must hold: ready tokens by key, then by seq."""
+        ready = place._store._ready
+        return sorted((priority_key(token), seq) for seq, token in ready.items())
+
+    def test_entries_follow_key_then_seq_across_sublists(self, monkeypatch):
+        """Random keys with heavy ties, inserted and removed at random, stay in ``(key, seq)`` order."""
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 4)
+        rng = random.Random(93)
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        live: list[Token] = []
+        for _ in range(600):
+            if live and rng.random() < 0.4:
+                victim = live.pop(rng.randrange(len(live)))
+                place.retrieve_specific([victim])
+            else:
+                token = Token(payload={"p": rng.randrange(10)})
+                place.deposit(token)
+                live.append(token)
+            assert self._entries(place) == self._expected(place)
+        index = place._store.key_index(1)
+        assert len(index._entries._lists) > 1, "the run must span several sublists to mean anything"
+        assert all(len(sub) <= 8 for sub in index._entries._lists)
+        assert index._entries._maxes == [sub[-1] for sub in index._entries._lists]
+
+    def test_ties_read_in_insertion_order(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 2)
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        tokens = [Token(payload={"p": i % 2, "id": i}) for i in range(10)]
+        for token in tokens:
+            place.deposit(token)
+        served = place.peek_by_key(1, 10)
+        assert [t.payload["id"] for t in served] == [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]
+
+    def test_filter_rejects_leave_the_index_unchanged(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 2)
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        for p in (5, 3, 8, 1, 4, 7, 2, 6):
+            place.deposit(Token(payload={"p": p}))
+        before = self._entries(place)
+        assert [t.payload["p"] for t in place.peek_by_key(1, 2, even_filter)] == [2, 4]
+        assert [t.payload["p"] for t in place.peek_by_key(1, 99, even_filter)] == [2, 4, 6, 8]
+        assert place.peek_by_key(1, 3, lambda t: False) == []
+        assert self._entries(place) == before
+
+    def test_a_raising_predicate_leaves_the_index_intact(self):
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        for p in (3, 1, 2):
+            place.deposit(Token(payload={"p": p}))
+        before = self._entries(place)
+
+        def boom(token):
+            if token.payload["p"] == 2:
+                raise RuntimeError("bad filter")
+            return False
+
+        with pytest.raises(RuntimeError):
+            place.peek_by_key(1, 3, boom)
+        assert self._entries(place) == before
+        assert [t.payload["p"] for t in place.peek_by_key(1, 3)] == [1, 2, 3]
+
+    @staticmethod
+    def _filled(n=12):
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        place.register_key_index(2, lambda t: -t.payload["p"])
+        tokens = [Token(payload={"p": (i * 5) % n}) for i in range(n)]
+        for token in tokens:
+            place.deposit(token)
+        return place, tokens
+
+    def _assert_index_matches_ready(self, place):
+        store = place._store
+        for index_id in (1, 2):
+            index = store.key_index(index_id)
+            assert len(index) == len(store._ready)
+            assert len(index._entry_of) == len(store._ready)
+            assert {seq for _, seq in index._entries} == set(store._ready)
+        assert self._entries(place, 1) == self._expected(place)
+
+    @pytest.mark.parametrize(
+        "remove",
+        [
+            pytest.param(lambda place, tokens: place.retrieve(5), id="take_available-retrieve"),
+            pytest.param(lambda place, tokens: place.retrieve_all(), id="take_available-retrieve_all"),
+            pytest.param(lambda place, tokens: place.retrieve_specific(tokens[3:8]), id="remove_identity"),
+            pytest.param(lambda place, tokens: place._store.drop(place._store._seq_of[id(tokens[4])]), id="drop"),
+            pytest.param(lambda place, tokens: place._restore_tokens(tuple(tokens[::3])), id="drop_all"),
+            pytest.param(lambda place, tokens: place._store.drop_all(), id="drop_all-empty"),
+        ],
+    )
+    def test_every_removal_path_deletes_eagerly(self, remove, monkeypatch):
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 2)
+        place, tokens = self._filled()
+        self._assert_index_matches_ready(place)
+        before = len(place)
+        remove(place, tokens)
+        assert len(place) < before, "the removal must actually remove something"
+        self._assert_index_matches_ready(place)
+
+    def test_incomparable_insert_leaves_the_entries_unchanged(self, monkeypatch):
+        """A failed insert raises before it touches anything, so the structure stays sorted."""
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 2)
+        entries = places_module._SortedEntries()
+        for seq, key in enumerate((5, 1, 9, 3, 7)):
+            entries.add((key, seq))
+        before = (list(entries), [list(sub) for sub in entries._lists], list(entries._maxes), len(entries))
+        for bad in (("x", 10), (None, 11)):
+            with pytest.raises(TypeError):
+                entries.add(bad)
+            assert (list(entries), [list(sub) for sub in entries._lists], list(entries._maxes), len(entries)) == before
+
+    def test_incomparable_keys_disable_then_rearm(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        good = [Token(payload={"p": p}) for p in (3, 1, 2)]
+        for token in good:
+            place.deposit(token)
+        bad = Token(payload={"p": "x"})
+        place.deposit(bad)
+        index = place._store.key_index(1)
+        assert index.disabled and len(index) == 0 and not index._entry_of
+        assert place.peek_by_key(1, 3) is None
+        place.retrieve_specific([bad])  # removing a token from a disabled index is harmless
+
+        assert place.rearm_key_index(1) is True
+        assert [t.payload["p"] for t in place.peek_by_key(1, 3)] == [1, 2, 3]
+        assert len(index) == len(place) == 3
+
+    def test_a_raising_key_disables_then_rearms(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        place.deposit(Token(payload={"p": 2}))
+        poison = Token(payload={})
+        place.deposit(poison)
+        index = place._store.key_index(1)
+        assert index.disabled and len(index) == 0
+        assert place.rearm_key_index(1) is False, "no rebuild while the bad token is still ready"
+
+        place.retrieve_specific([poison])
+        place.deposit(Token(payload={"p": 1}))
+        assert place.rearm_key_index(1) is True
+        assert [t.payload["p"] for t in place.peek_by_key(1, 5)] == [1, 2]
+        assert len(index) == len(place) == 2
+
+    def test_a_raising_key_during_registration_disables(self):
+        place = Place("p")
+        place.deposit(Token(payload={"p": 1}))
+        place.deposit(Token(payload={}))
+        place.register_key_index(1, priority_key)
+        index = place._store.key_index(1)
+        assert index.disabled and index._bad_seq == 1 and len(index) == 0
+
+    def test_incomparable_keys_during_registration_disable(self):
+        place = Place("p")
+        place.deposit(Token(payload={"p": 1}))
+        place.deposit(Token(payload={"p": "x"}))
+        place.register_key_index(1, priority_key)
+        index = place._store.key_index(1)
+        assert index.disabled and index._bad_seq is None
+
+    def test_timed_tokens_still_force_the_fallback(self):
+        """Timed tokens stay outside the index; while any is held, reads decline."""
+        place = Place("p")
+        place.register_key_index(1, priority_key)
+        for p in (3, 1):
+            place.deposit(Token(payload={"p": p}))
+        timed = Token(payload={"p": 0}, available_at=1e18)
+        place.deposit(timed)
+        index = place._store.key_index(1)
+        assert place.peek_by_key(1, 3) is None
+        assert len(index) == 2, "the timed token is not indexed"
+
+        place.retrieve_specific([timed], model_time=2e18)
+        assert [t.payload["p"] for t in place.peek_by_key(1, 3)] == [1, 3]
+        assert len(index) == len(place) == 2
+
+    def test_nan_keys_are_still_removed(self, monkeypatch):
+        """NaN orders inconsistently, which can mislead bisection; removal must still find it."""
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 2)
+        place = Place("p")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        tokens = [Token(payload={"k": k}) for k in (1.0, math.nan, 0.5, math.nan, 2.0, 0.1, math.nan)]
+        for token in tokens:
+            place.deposit(token)
+        index = place._store.key_index(1)
+        for token in tokens:
+            place.retrieve_specific([token])
+            assert not index.disabled
+            assert len(index) == len(place)
+        assert len(index) == 0

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A keyed arc with a `filter` now reads past the tokens it rejects without disturbing the
+  key index** ([#93](https://github.com/philgresh/cpnx/issues/93) §2). A certified
+  `InputArc.key` is served from an index on the place (`places._KeyIndex`). It was a min-heap,
+  so a read popped every token the arc's `filter` rejected and pushed it back afterwards, at
+  O(log n) each. The index is now a sorted sequence (`places._SortedEntries`: a list of sorted
+  sublists of up to about 2,000 entries, stdlib-only), and a read walks it in order without
+  changing anything. Reading one token past 10,000 rejected ones went from ~7,700 µs to
+  ~1,300 µs, and a keyed drain behind 10,000 rejected tokens from ~7,900 µs to ~1,600 µs per
+  firing. Deposits into a keyed place cost a sorted insert instead of a heap push, and each
+  token's entry is now deleted when it leaves (below): a deposit costs about 0.4 µs more at
+  1,000 tokens and 2 µs more at 100,000. The `(key, seq)` order, ties in insertion order, is
+  unchanged, as are the self-disabling on a raising or incomparable key and the rate-limited
+  re-arm. `benchmarks/bench_key_index.py` measures both sides.
+
+### Fixed
+
+- **A key index no longer grows without bound when its place is drained by something else**
+  ([#93](https://github.com/philgresh/cpnx/issues/93) §1). The heap deleted lazily: an entry
+  left only when it reached the top during a keyed read. A token taken by a FIFO `retrieve`,
+  another arc or `retrieve_specific` left its entry, and its key, behind for good, so a place
+  holding a steady 100 tokens held 200,000 entries after 200,000 deposits. The place now
+  deletes a token's entry from every key index whenever a ready token leaves it, so the index
+  always holds exactly the place's ready tokens.
+
 ## [0.8.0] — 2026-11-13
 
 ### Changed

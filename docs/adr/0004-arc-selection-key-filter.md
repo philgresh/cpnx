@@ -92,9 +92,16 @@ Building that index is deferred to
 this change — do not read this ADR as claiming the perf win has landed.
 
 > **Update — the index has since landed.** The follow-up work described above is
-> implemented: a *certified* `key` is served from a persistent `(key, seq)` min-heap on the
+> implemented: a *certified* `key` is served from a persistent `(key, seq)` index on the
 > place (`places._KeyIndex`), and a deep keyed drain measured 2441 → 143 µs/order at 20 000
-> tokens, growing 2.0× across a 40× depth increase instead of 19×. The paragraph above is
+> tokens, growing 2.0× across a 40× depth increase instead of 19×. The index began as a
+> min-heap with lazy deletion. [Issue #93](https://github.com/philgresh/cpnx/issues/93) §2
+> replaced it with a sorted sequence (`places._SortedEntries`, a two-level bucketed list,
+> stdlib-only) that the store deletes from eagerly whenever a ready token leaves. A read with
+> a `filter` now walks past rejected tokens without popping and re-pushing them, and the
+> index always holds exactly the place's ready tokens, where the heap kept a dead entry for
+> every token consumed by anything other than the keyed read (#93 §1). The `(key, seq)`
+> order, the self-disabling and the re-arm rate limit are unchanged. The paragraph above is
 > preserved as written because it was true of *this* decision: the split was the
 > prerequisite, and shipping it without the index was the deliberate choice. What the index
 > confirmed is the claim this ADR rests on — that per-token `key` is indexable and an opaque

@@ -13,6 +13,7 @@ python benchmarks/bench_cafe_concurrency.py
 python benchmarks/bench_resource_return.py
 python benchmarks/bench_shop_join.py
 python benchmarks/bench_self_join_chain.py
+python benchmarks/bench_key_index.py
 python benchmarks/consensus/benchmark_consensus.py
 ```
 
@@ -36,6 +37,7 @@ Two tiers:
 | `bench_guard_join.py` | micro + macro | Binding-search cost of a guard join over a deep place ([#59](https://github.com/philgresh/cpnx/issues/59), cause C; [#64](https://github.com/philgresh/cpnx/issues/64)): N jobs matched to 8 workers on `wid`, once through an equality guard and once through `InputArc.join_key`. **probe**: per-call `_resolve_binding` when the head job matches (`hit`, must stay flat as `N` doubles) and when nothing matches (`miss`: linear with the guard, since `FIRST` inspects every candidate, and flat with `join_key`). **drive**: `drive_to_quiescence` until every job is matched, both ways. |
 | `bench_shop_join.py` | macro | Per-step cost of [#59](https://github.com/philgresh/cpnx/issues/59)'s job-shop net, where workers scale with jobs (one per 130), so both sides of the `resume` join grow with `N`. `drive_to_quiescence` per step, once with the original equality guard and once with `InputArc.join_key` ([ADR 0010](../docs/adr/0010-equi-join-index.md), [ADR 0011](../docs/adr/0011-incremental-join-key-match.md)). The `join_key` column must stay ~flat as `N` doubles. |
 | `bench_self_join_chain.py` | micro | A self-join reading one place with two `join_key` functions over a `manager == id` chain ([#78](https://github.com/philgresh/cpnx/issues/78), [ADR 0011](../docs/adr/0011-incremental-join-key-match.md)): per-call guard-free and guarded probes, `FIRST` firings with and without a guard, and a guard-free probe past a backlog of self-managed keys that fail Hall's condition. Every column must stay ~flat as `N` quadruples. |
+| `bench_key_index.py` | micro + macro | The place key index behind a certified `InputArc.key` ([ADR 0004](../docs/adr/0004-arc-selection-key-filter.md), [#93](https://github.com/philgresh/cpnx/issues/93)). **filter**: a keyed drain, and a single `peek_by_key`, past `R` tokens the arc's `filter` rejects, all keyed below the tokens it takes. **deposit**: `fill` deposits `N` random keys into a keyed place; `fifo` holds a steady `D` tokens, depositing one and FIFO-retrieving one per step, and reports the index's size afterwards, which must equal `D`. |
 | `bench_cafe_throughput.py` | macro | End-to-end throughput (`us/order`, `us/step`) of the cafe net processing N orders, swept over `N` and the binding regime. Reveals how per-step engine cost scales with marking depth. Single-worker by construction. |
 | `bench_cafe_concurrency.py` | macro | Wall-clock **makespan** against `max_workers`, swept over queue depth and guard regime. The only script here that says anything about parallelism. |
 | `bench_station_costs.py` | macro | µs/order against queue depth for each opt-in station's selection shape (certified vs. uncertified `key`, filter-only, timed×key), plus the arc-ordering and `binding_search_limit` search-budget sweeps. Answers the "Unmeasured combinations" audit below. |
