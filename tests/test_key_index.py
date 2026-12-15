@@ -25,7 +25,6 @@ needed, for different reasons.
 
 import random
 import time
-from collections import OrderedDict
 
 import pytest
 
@@ -53,6 +52,11 @@ def not_hidden(token: Token) -> bool:
 
 
 _MUTABLE: dict[str, int] = {}
+
+
+def payload_key(token: Token) -> object:
+    """Certified per-token key: the payload's ``k``, whatever it holds."""
+    return token.payload["k"]
 
 
 def uncertified_key(token: Token) -> int:
@@ -285,14 +289,22 @@ class TestKeyIndexCompaction:
         return 2 * peak_live + places_module._STALE_ENTRY_SLACK
 
     def _steady_drain(self, *, peek_every_step, drain="fifo"):
-        """Hold ``LIVE`` tokens with random keys, consuming one per deposit; track the peak heap size."""
+        """Hold ``LIVE`` tokens with random keys, consuming one per deposit.
+
+        Returns the place, its index, the peak heap size and how many deposits rebuilt the heap.
+        A deposit pushes one entry, so a heap that comes out of a deposit no larger than it went
+        in was rebuilt.
+        """
         rng = random.Random(0)
         place = Place("q")
         place.register_key_index(1, lambda t: t.payload["k"])
         index = place._store.key_index(1)
         peak = 0
+        rebuilds = 0
         for step in range(1, self.STEPS + 1):
+            before = len(index._heap)
             place.deposit(Token(payload={"k": rng.random()}))
+            rebuilds += len(index._heap) <= before
             if step > self.LIVE:
                 if drain == "fifo":
                     place.retrieve(1)
@@ -303,22 +315,33 @@ class TestKeyIndexCompaction:
                 place.peek_by_key(1, 1)
             assert len(index._heap) <= self._bound(self.LIVE + 1)
             peak = max(peak, len(index._heap))
-        return place, index, peak
+        return place, index, peak, rebuilds
 
     @pytest.mark.parametrize("peek_every_step", [False, True], ids=["fifo", "fifo+keyed-peeks"])
     def test_heap_stays_within_a_constant_factor_of_the_place(self, peek_every_step):
-        place, index, peak = self._steady_drain(peek_every_step=peek_every_step)
+        place, index, peak, _ = self._steady_drain(peek_every_step=peek_every_step)
         assert len(place) == self.LIVE
         assert peak <= self._bound(self.LIVE + 1)
 
     def test_heap_stays_bounded_under_retrieve_specific(self):
-        place, index, peak = self._steady_drain(peek_every_step=False, drain="specific")
+        place, index, peak, _ = self._steady_drain(peek_every_step=False, drain="specific")
         assert len(place) == self.LIVE
         assert peak <= self._bound(self.LIVE + 1)
 
+    @pytest.mark.parametrize("drain", ["fifo", "specific"])
+    def test_rebuilds_are_amortized_over_many_deposits(self, drain):
+        """The upper bound alone passes for a heap rebuilt on every deposit, which is O(live) each.
+
+        A rebuild leaves at most ``LIVE + 1`` entries, so at least ``LIVE + _STALE_ENTRY_SLACK``
+        deposits pass before the next one: about 120 rebuilds over this drain. Compacting at
+        ``entries > live`` instead would rebuild on nearly every deposit.
+        """
+        _, _, _, rebuilds = self._steady_drain(peek_every_step=False, drain=drain)
+        assert 0 < rebuilds <= self.STEPS // self.LIVE
+
     def test_keyed_reads_keep_key_seq_order_after_compaction(self):
         """Compaction keeps every live entry, so reads stay in ascending ``(key, seq)`` order."""
-        place, index, _ = self._steady_drain(peek_every_step=False)
+        place, index, _, _ = self._steady_drain(peek_every_step=False)
         expected = sorted(place._store.iter_insertion_order(), key=lambda t: t.payload["k"])
         assert place.peek_by_key(1, self.LIVE) == expected
 
@@ -351,17 +374,92 @@ class TestKeyIndexCompaction:
         assert index._heap == []
         assert place.peek_by_key(1, 1) is None
 
+    @pytest.mark.parametrize("drain", ["fifo", "specific", "all"])
+    def test_a_drained_place_keeps_no_entries(self, drain):
+        """Compaction runs only on an untimed deposit, so a burst that is then drained some other
+        way would otherwise keep every entry, and its key object, for as long as no untimed
+        deposit came. Emptying the ready set empties the index instead."""
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        rng = random.Random(0)
+        tokens = [Token(payload={"k": rng.random()}) for _ in range(10_000)]
+        for token in tokens:
+            place.deposit(token)
+        if drain == "fifo":
+            place.retrieve(len(tokens))
+        elif drain == "specific":
+            place.retrieve_specific(tokens[::-1])
+        else:
+            place.retrieve_all()
+        index = place._store.key_index(1)
+        assert len(place) == 0
+        assert index._heap == []
+
+        for i in range(500):  # timed deposits never reach the key index
+            place.deposit(Token(payload={"k": 0.0}, available_at=1e9 + i))
+        assert index._heap == []
+
+        place.deposit(Token(payload={"k": 0.5}))  # and the index still serves afterwards
+        assert not index.disabled
+        assert [t.payload["k"] for t in index.peek_ordered(place._store._ready, 1)] == [0.5]
+
+    @staticmethod
+    def _stock_incomparable_siblings(place, index_id):
+        """Leave *place*'s index with two incomparable keys that no push ever compared.
+
+        ``(1, "x")`` and ``(1, 2)`` both sit under the root ``(0, 0)``. A push compares the new
+        entry only with its parents, and a sibling is never a parent, so both pushes succeed.
+        The two meet only once the root goes stale and a rebuild re-heapifies the live entries.
+        The root and 79 more tokens then leave, so the next deposit finds the heap bloated
+        (82 entries over 2 live tokens). Returns the ``(1, "x")`` token.
+        """
+        root, odd, even = (Token(payload={"k": k}) for k in ((0, 0), (1, "x"), (1, 2)))
+        for token in (root, odd, even):
+            place.deposit(token)
+        index = place._store.key_index(index_id)
+        assert [entry[0] for entry in index._heap] == [(0, 0), (1, "x"), (1, 2)]
+        fillers = [Token(payload={"k": (0, i)}) for i in range(1, 80)]
+        for token in fillers:
+            place.deposit(token)
+        place.retrieve_specific([root, *fillers])
+        assert not index.disabled
+        return odd
+
     def test_incomparable_keys_met_by_compaction_disable_the_index(self):
-        """Re-heapifying can compare keys that never met on a push; that disables, it does not raise."""
-        index = places_module._KeyIndex(lambda t: t.payload["k"])
-        ready = OrderedDict()
-        # A hand-built heap the pushes could have produced: incomparable keys never compared.
-        index._heap = [(0, 0), ("a", 1)] + [(0, seq) for seq in range(2, 200)]
-        ready[0] = Token(payload={"k": 0})
-        ready[1] = Token(payload={"k": "a"})
-        index.compact(ready)
+        """The deposit that triggers the rebuild must not raise; the index disables instead."""
+        place = Place("q")
+        place.register_key_index(1, payload_key)
+        self._stock_incomparable_siblings(place, 1)
+        place.deposit(Token(payload={"k": (2, 0)}))  # this deposit compacts
+
+        index = place._store.key_index(1)
         assert index.disabled
         assert index._heap == []
+        assert {t.payload["k"] for t in place.peek(len(place))} == {(1, "x"), (1, 2), (2, 0)}
+        assert place.peek_by_key(1, 1) is None
+
+    def test_engine_rearms_an_index_compaction_disabled(self):
+        """No selection fault reports this disable, so the engine must notice it on the keyed read.
+
+        Once the ``(1, "x")`` token has left, the fallback sort succeeds, and that success must
+        re-arm the index instead of leaving the arc on the full-pool sort for good.
+        """
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        net.add_place(Place("out"))
+        arc = InputArc("in", key=payload_key)
+        net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
+        place = net.places["in"]
+        net._ensure_key_index(arc, place)
+        odd = self._stock_incomparable_siblings(place, id(arc))
+        place.deposit(Token(payload={"k": (2, 0)}))
+        index = place._store.key_index(id(arc))
+        assert index.disabled
+
+        place.retrieve_specific([odd])
+        assert net.step()
+        assert not index.disabled
+        assert [t.payload["k"] for t in place.peek_by_key(id(arc), 2)] == [(2, 0)]  # the step took (1, 2)
 
 
 class TestKeyIndexRearm:

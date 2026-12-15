@@ -613,8 +613,11 @@ entries above 100 are stale:
   memory; it does not speed anything up.
 - **The timed heaps, also bounded by the fix, do not show this growth in the cafe.** A keyed
   place holding timed tokens falls back to a full-pool read on every firing (the timed×key
-  residual, [#25]), and that read discards every stale timed entry it passes. Their growth
-  shows only when tokens leave through `retrieve_specific` and nothing reads the place.
+  residual, [#25]), and that read discards every stale timed entry it passes. They grow when
+  timed tokens leave through `retrieve_specific` and nothing reads the place FIFO or in
+  full. Boundary queries alone do not clear them: with `earliest_cooling_after` called on
+  every third step, 100 live timed tokens left 77,018 stale `_matured` entries after
+  100,000 steps before the fix.
 
 To reproduce the "before" columns, point the script at a checkout without the fix:
 `CPNX_SRC=/path/to/old/src python benchmarks/bench_rush_rail.py`.

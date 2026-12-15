@@ -3,9 +3,10 @@
 A certified `InputArc.key` is served from a `(key, seq)` min-heap on the place, and that heap
 deletes lazily: an entry goes stale when its token leaves, and is dropped only when it reaches
 the top during a keyed read. When the same place is also drained FIFO, the stale entries sit
-deep in the heap. Before #93 §1 nothing compacted the heap, so it grew by one entry, and kept
-one key object alive, for every ticket the FIFO consumer ever took. Now a deposit compacts it
-once it holds more than `2 * live + 64` entries.
+deep in the heap, below anything the keyed reads reach. Before #93 §1 nothing compacted the
+heap, so it grew for as long as the run lasted. In this workload about 40% of the FIFO
+consumer's tickets left a stale entry behind, each keeping its key object alive. Now each
+deposit compacts the heap if it holds more than `2 * live + 64` entries.
 
 The workload is the 🏃 rush rail (`build_cafe(rush_rail=True)`, see
 `cafe/stations/rush_rail.py`). The rail opens with `DEPTH` tickets, and then `N` customers
@@ -61,7 +62,8 @@ NET_SEED = 20261215
 #: Tickets on the rail for the whole run.
 DEPTH = 100
 
-#: Arrival counts. Each is a full run; at about 200 µs per order the largest takes about 30 s.
+#: Arrival counts. Each is a full run. At about 345 µs per order, the largest takes about 55 s
+#: per arm, and the whole table about 2.5 minutes.
 ARRIVALS = (10_000, 40_000, 160_000)
 
 ARMS = {"runner": True, "triage-only": False}

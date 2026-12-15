@@ -34,10 +34,10 @@ _seq_key = operator.itemgetter(0)
 #: recovery. The re-arm path reads this live, so tests may monkeypatch it.
 _KEY_INDEX_REARM_MIN_DEPOSITS = 64
 
-#: Lazily deleted heaps (`_KeyIndex`, and the `_TokenStore` timed heaps) are compacted once they
-#: hold more than ``2 * live + _STALE_ENTRY_SLACK`` entries, so stale entries left by tokens that
-#: left another way never outnumber the live ones by more than this. The slack keeps a small
-#: place from compacting on every deposit.
+#: Lazily deleted heaps (`_KeyIndex`, and the `_TokenStore` timed heaps) are checked on each
+#: deposit of their kind and compacted if they hold more than ``2 * live + _STALE_ENTRY_SLACK``
+#: entries. The bound holds right after each such deposit; removals in between can leave a heap
+#: above it until the next one. The slack keeps a small place from compacting on every deposit.
 _STALE_ENTRY_SLACK = 64
 
 
@@ -58,12 +58,17 @@ class _KeyIndex:
 
     **Bounded size.** A peek drops only the stale entries above the live ones it reads, and a
     keyed place is often drained some other way too (FIFO `Place.retrieve`,
-    `retrieve_specific`, another arc), which leaves its entries behind. So after each deposit
-    the store calls `compact`, which rebuilds the heap from its live entries once it holds
-    more than ``2 * len(ready) + _STALE_ENTRY_SLACK`` of them. The heap stays within that
-    bound, each stale entry (and the key object it keeps alive) is freed within O(ready)
-    deposits, and the rebuild costs amortized O(1) per deposit. It keeps every live
-    ``(key, seq)`` entry, so the read order does not change.
+    `retrieve_specific`, another arc), which leaves its entries behind. Two things bound them:
+
+    - after each untimed deposit the store calls `compact`, which rebuilds the heap from its
+      live entries if it holds more than ``2 * len(ready) + _STALE_ENTRY_SLACK`` of them. The
+      bound holds right after every untimed deposit, at amortized O(1) cost per deposit.
+      Removals between deposits can leave the heap above it, never above its size at the
+      last deposit;
+    - the store empties the heap (`clear`) whenever its ready set becomes empty, so a drained
+      place holds no entries and no key objects, however deep it once was.
+
+    A rebuild keeps every live ``(key, seq)`` entry, so the read order does not change.
 
     Ordering is ``(key, seq)``: ascending key, insertion order within a tie — exactly what
     PR 1's stable ascending sort produced, which is what lets the index be a pure
@@ -120,8 +125,11 @@ class _KeyIndex:
         """Rebuild the heap from its live entries if stale ones have piled up (see class docstring).
 
         A no-op on a disabled index, which holds no heap. Re-heapifying compares entries that
-        were never compared before, so incomparable keys can surface here; that disables the
-        index, as it would on a push.
+        were never compared before, so incomparable keys can surface here even though every
+        push succeeded; that disables the index, as it would on a push, and the deposit does
+        not raise. The engine notices a disabled index the next time a keyed read declines
+        (`PetriNet._materialize_pool`) and re-arms it once selection succeeds, as for any
+        other keying failure.
         """
         if self.disabled or not _is_bloated(len(self._heap), len(ready)):
             return
@@ -629,9 +637,10 @@ class _TokenStore:
     last timed token resets both heaps and the split to ``-inf``. Both heaps are
     lazily deleted: an entry is stale once its ``seq`` is no longer in `_cooling_by_seq`
     (the authoritative membership for every timed token, matured or not). A place that
-    always holds some timed token never hits that reset, so a timed deposit also compacts
-    both heaps (`_compact_timed`) once together they hold more than
-    ``2 * len(_cooling_by_seq) + _STALE_ENTRY_SLACK`` entries. `_seq_of` maps
+    always holds some timed token never hits that reset, so each timed deposit also checks
+    both heaps (`_compact_timed`) and compacts them if together they hold more than
+    ``2 * len(_cooling_by_seq) + _STALE_ENTRY_SLACK`` entries. Likewise each key index is
+    checked on untimed deposits and emptied once `_ready` is (see `_KeyIndex`). `_seq_of` maps
     ``id(token)`` to its seq for O(1) removal by object identity.
 
     **Ordering contract:** every read yields available tokens in ``(available_at, seq)``
@@ -967,6 +976,8 @@ class _TokenStore:
             del self._seq_of[id(token)]
             taken.append(token)
             self._unjoin(seq, token)
+        if ready_pairs:
+            self._reset_key_indexes_if_unready()
         remaining = k - len(taken)
         if remaining > 0:
             matured = self._pop_matured_cooling(t_limit, remaining)
@@ -999,6 +1010,8 @@ class _TokenStore:
             if token is None:
                 return
             self._reset_if_untimed()
+        else:
+            self._reset_key_indexes_if_unready()
         self._unjoin(seq, token)
         self._reenable_join_indexes_if_empty()
 
@@ -1008,6 +1021,16 @@ class _TokenStore:
             self._cooling.clear()
             self._matured.clear()
             self._migrated_to = -math.inf
+
+    def _reset_key_indexes_if_unready(self) -> None:
+        """Empty every key index once the ready set is empty, so a drained place keeps no stale entries.
+
+        Every entry is stale at that point, and compaction runs only on a deposit, which may
+        never come or may only bring timed tokens. A disabled index already holds nothing.
+        """
+        if not self._ready:
+            for index in self._key_indexes.values():
+                index.clear()
 
     def remove_identity(self, tokens: Iterable[Token]) -> None:
         """Remove each of *tokens* by object identity. Callers must validate presence first."""

@@ -192,15 +192,22 @@ class TestLazyHeapCleanup:
         store = place._store
         live: list[Token] = []
         bound = 2 * 101 + places_module._STALE_ENTRY_SLACK  # compaction runs at deposit, with 101 held
+        rebuilds = 0
         for step in range(1, 20_001):
             token = Token(payload={}, available_at=float(step) + rng.random() * 50)
+            before = len(store._matured) + len(store._cooling)
             place.deposit(token)
+            # A deposit pushes one entry, so a total no larger than before means a rebuild.
+            rebuilds += len(store._matured) + len(store._cooling) <= before
             live.append(token)
             if len(live) > 100:
                 place.retrieve_specific([live.pop(rng.randrange(len(live)))], model_time=math.inf)
             if boundary_queries and step % 3 == 0:
                 store.earliest_cooling_after(float(step))
             assert len(store._matured) + len(store._cooling) <= bound
+
+        # Amortized O(1): at least `live + _STALE_ENTRY_SLACK` deposits pass between rebuilds.
+        assert 0 < rebuilds <= 20_000 // 100
 
         # Compaction keeps each live entry in its own heap, so reads keep `(available_at, seq)` order.
         expected = sorted(live, key=lambda t: t.available_at)

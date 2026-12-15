@@ -14,11 +14,12 @@ Demonstrates:
     certified [`InputArc.key`][cpnx.InputArc] is served from the place's persistent
     `(key, seq)` min-heap, and that heap deletes lazily: a consumed ticket's entry is dropped
     only when it reaches the top of the heap during a keyed read. The runner takes tickets in
-    FIFO order, so the entries it leaves behind usually sit deep in the heap. Before
-    [#93](https://github.com/philgresh/cpnx/issues/93) §1 nothing else removed them. A rail
-    holding 100 tickets carried one heap entry, and one key object, per ticket the runner
-    had ever served. Now a deposit compacts the heap once it holds more than
-    `2 * live + 64` entries.
+    FIFO order, so many of the entries it leaves behind sit deep in the heap, below anything
+    the barista's reads reach. Before [#93](https://github.com/philgresh/cpnx/issues/93) §1
+    nothing else removed them, so the heap grew for as long as the rush lasted: with the
+    rail at 100 tickets, about 40% of the runner's tickets stayed behind as a stale entry
+    holding its key object (32,095 after 160,000 orders). Now each deposit compacts the heap
+    if it holds more than `2 * live + 64` entries.
 
     Every other keyed station in the fixture stocks its queue once and drains it, so its
     heap only ever shrinks and this cost path never shows. This station needs arrivals that

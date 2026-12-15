@@ -2102,8 +2102,9 @@ class PetriNet:
         #: alternate (`step()` excludes cooling tokens, `is_quiescent()` includes them) — the
         #: latter otherwise cleared and re-armed the latch on every poll.
         self._selection_faulted: dict[tuple[str, str], frozenset[str]] = {}
-        #: ``id(InputArc)`` for arcs whose place key-index disabled itself on a *reported*
-        #: selection fault. The engine re-arms the index (`Place.rearm_key_index`) the next
+        #: ``id(InputArc)`` for arcs whose place key-index disabled itself, recorded on a
+        #: *reported* selection fault or when a keyed read finds the index disabled with no
+        #: fault to report (`_materialize_pool`). The engine re-arms the index (`Place.rearm_key_index`) the next
         #: time selection succeeds for the arc and discards it here, so the fast path recovers
         #: once the offending token is gone rather than staying disabled for the life of the
         #: net (issue #34). Empty for a net whose keys never raise, so the healthy path pays
@@ -3706,6 +3707,13 @@ class PetriNet:
             ordered = place.peek_by_key(id(arc), cap, arc.filter)
             if ordered is not None:
                 return ordered
+            if id(arc) not in self._key_index_disabled_arcs and place.key_index_disabled(id(arc)):
+                # The index disabled itself without a selection fault to report it: a push or
+                # a compaction met incomparable keys whose token has since left or is
+                # filtered out, so the fallback sort below succeeds. Record the arc anyway, so
+                # that success re-arms the index (`_maybe_rearm_key_index`) rather than
+                # leaving the arc on the full-pool sort for good.
+                self._key_index_disabled_arcs.add(id(arc))
         return place.peek(len(place), model_time=t_limit)
 
     def _fifo_pool(self, place: Place, t_limit: float | None, cap: int | None, *, lazy: bool) -> _Pool:
