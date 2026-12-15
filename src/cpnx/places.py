@@ -34,6 +34,17 @@ _seq_key = operator.itemgetter(0)
 #: recovery. The re-arm path reads this live, so tests may monkeypatch it.
 _KEY_INDEX_REARM_MIN_DEPOSITS = 64
 
+#: Lazily deleted heaps (`_KeyIndex`, and the `_TokenStore` timed heaps) are compacted once they
+#: hold more than ``2 * live + _STALE_ENTRY_SLACK`` entries, so stale entries left by tokens that
+#: left another way never outnumber the live ones by more than this. The slack keeps a small
+#: place from compacting on every deposit.
+_STALE_ENTRY_SLACK = 64
+
+
+def _is_bloated(entries: int, live: int) -> bool:
+    """Whether a lazily deleted heap of *entries* entries over *live* tokens is due for compaction."""
+    return entries > 2 * live + _STALE_ENTRY_SLACK
+
 
 class _KeyIndex:
     """A persistent ``(key, seq)`` min-heap over one [`_TokenStore`][]'s ready tokens.
@@ -44,6 +55,15 @@ class _KeyIndex:
     ``seq`` is gone from the store's ready set, and is discarded permanently the first time
     it surfaces. ``seq`` is monotonic and never reused, so a stale entry can never be
     mistaken for a live one.
+
+    **Bounded size.** A peek drops only the stale entries above the live ones it reads, and a
+    keyed place is often drained some other way too (FIFO `Place.retrieve`,
+    `retrieve_specific`, another arc), which leaves its entries behind. So after each deposit
+    the store calls `compact`, which rebuilds the heap from its live entries once it holds
+    more than ``2 * len(ready) + _STALE_ENTRY_SLACK`` of them. The heap stays within that
+    bound, each stale entry (and the key object it keeps alive) is freed within O(ready)
+    deposits, and the rebuild costs amortized O(1) per deposit. It keeps every live
+    ``(key, seq)`` entry, so the read order does not change.
 
     Ordering is ``(key, seq)``: ascending key, insertion order within a tie — exactly what
     PR 1's stable ascending sort produced, which is what lets the index be a pure
@@ -95,6 +115,23 @@ class _KeyIndex:
             self.disable()
             return False
         return True
+
+    def compact(self, ready: "OrderedDict[int, Token]") -> None:
+        """Rebuild the heap from its live entries if stale ones have piled up (see class docstring).
+
+        A no-op on a disabled index, which holds no heap. Re-heapifying compares entries that
+        were never compared before, so incomparable keys can surface here; that disables the
+        index, as it would on a push.
+        """
+        if self.disabled or not _is_bloated(len(self._heap), len(ready)):
+            return
+        live = [entry for entry in self._heap if entry[1] in ready]
+        try:
+            heapq.heapify(live)
+        except Exception:
+            self.disable()
+            return
+        self._heap = live
 
     def disable(self) -> None:
         """Stop serving this index and release its heap. Can be undone by `rearm`."""
@@ -591,7 +628,10 @@ class _TokenStore:
     another. FIFO reads only walk `_matured` then `_cooling` and never move it. Removing the
     last timed token resets both heaps and the split to ``-inf``. Both heaps are
     lazily deleted: an entry is stale once its ``seq`` is no longer in `_cooling_by_seq`
-    (the authoritative membership for every timed token, matured or not). `_seq_of` maps
+    (the authoritative membership for every timed token, matured or not). A place that
+    always holds some timed token never hits that reset, so a timed deposit also compacts
+    both heaps (`_compact_timed`) once together they hold more than
+    ``2 * len(_cooling_by_seq) + _STALE_ENTRY_SLACK`` entries. `_seq_of` maps
     ``id(token)`` to its seq for O(1) removal by object identity.
 
     **Ordering contract:** every read yields available tokens in ``(available_at, seq)``
@@ -753,9 +793,11 @@ class _TokenStore:
             self._ready[seq] = token
             for index in self._key_indexes.values():
                 index.add(seq, token)
+                index.compact(self._ready)
         else:
             self._push_timed((token.available_at, seq))
             self._cooling_by_seq[seq] = token
+            self._compact_timed()
         for join_index in self._join_indexes.values():
             join_index.add(seq, token)
 
@@ -774,6 +816,20 @@ class _TokenStore:
         """Restore entries popped by a non-destructive read; see `_push_timed`."""
         for entry in entries:
             self._push_timed(entry)
+
+    def _compact_timed(self) -> None:
+        """Drop stale entries from both timed heaps once they outnumber the live ones (see class docstring).
+
+        Each heap keeps its own live entries, so the `_migrated_to` split and the read order
+        are unchanged. Amortized O(1) per timed deposit.
+        """
+        live = self._cooling_by_seq
+        if not _is_bloated(len(self._matured) + len(self._cooling), len(live)):
+            return
+        self._matured = [entry for entry in self._matured if entry[1] in live]
+        self._cooling = [entry for entry in self._cooling if entry[1] in live]
+        heapq.heapify(self._matured)
+        heapq.heapify(self._cooling)
 
     def _migrate(self, t_limit: float) -> None:
         """Move `_cooling` entries at or before *t_limit* to `_matured`, if time moved forward.

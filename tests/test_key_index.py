@@ -23,7 +23,9 @@ staleness check) fails 6-8 of them and none of the equivalence tests. Both group
 needed, for different reasons.
 """
 
+import random
 import time
+from collections import OrderedDict
 
 import pytest
 
@@ -261,6 +263,105 @@ class TestKeyIndexMaintenance:
         arc.key = lambda t: -t.payload["p"]  # now descending
         net._ensure_key_index(arc, place)
         assert [t.payload["p"] for t in place.peek_by_key(id(arc), 3)] == [2, 1, 0]
+
+
+class TestKeyIndexCompaction:
+    """Stale entries left by other drains are compacted away (issue #93 §1).
+
+    Deletion is lazy, and a peek drops only the stale entries above the live ones it reads, so
+    a keyed place drained FIFO (or by `retrieve_specific`, or another arc) used to keep every
+    consumed token's entry forever: 200,000 entries over 100 live tokens after 200k steps.
+    """
+
+    LIVE = 100
+    STEPS = 20_000
+
+    @staticmethod
+    def _bound(peak_live):
+        """The documented ceiling, ``2 * len(ready) + _STALE_ENTRY_SLACK``, at the place's peak size.
+
+        Compaction runs at deposit, when the place holds one token more than after the drain.
+        """
+        return 2 * peak_live + places_module._STALE_ENTRY_SLACK
+
+    def _steady_drain(self, *, peek_every_step, drain="fifo"):
+        """Hold ``LIVE`` tokens with random keys, consuming one per deposit; track the peak heap size."""
+        rng = random.Random(0)
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        index = place._store.key_index(1)
+        peak = 0
+        for step in range(1, self.STEPS + 1):
+            place.deposit(Token(payload={"k": rng.random()}))
+            if step > self.LIVE:
+                if drain == "fifo":
+                    place.retrieve(1)
+                else:
+                    tokens = list(place._store.iter_insertion_order())
+                    place.retrieve_specific([tokens[rng.randrange(len(tokens))]])
+            if peek_every_step:
+                place.peek_by_key(1, 1)
+            assert len(index._heap) <= self._bound(self.LIVE + 1)
+            peak = max(peak, len(index._heap))
+        return place, index, peak
+
+    @pytest.mark.parametrize("peek_every_step", [False, True], ids=["fifo", "fifo+keyed-peeks"])
+    def test_heap_stays_within_a_constant_factor_of_the_place(self, peek_every_step):
+        place, index, peak = self._steady_drain(peek_every_step=peek_every_step)
+        assert len(place) == self.LIVE
+        assert peak <= self._bound(self.LIVE + 1)
+
+    def test_heap_stays_bounded_under_retrieve_specific(self):
+        place, index, peak = self._steady_drain(peek_every_step=False, drain="specific")
+        assert len(place) == self.LIVE
+        assert peak <= self._bound(self.LIVE + 1)
+
+    def test_keyed_reads_keep_key_seq_order_after_compaction(self):
+        """Compaction keeps every live entry, so reads stay in ascending ``(key, seq)`` order."""
+        place, index, _ = self._steady_drain(peek_every_step=False)
+        expected = sorted(place._store.iter_insertion_order(), key=lambda t: t.payload["k"])
+        assert place.peek_by_key(1, self.LIVE) == expected
+
+    def test_compaction_preserves_insertion_order_within_key_ties(self):
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        live: list[Token] = []
+        for i in range(2_000):
+            token = Token(payload={"p": i % 3, "i": i})
+            place.deposit(token)
+            live.append(token)
+            if len(live) > 30:
+                place.retrieve_specific([live.pop(0)])
+        index = place._store.key_index(1)
+        assert len(index._heap) <= self._bound(len(live) + 1)
+
+        expected = sorted(live, key=lambda t: t.payload["p"])  # stable: ties stay in deposit order
+        assert place.peek_by_key(1, len(live)) == expected
+
+    def test_a_disabled_index_is_left_alone(self):
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        place.deposit(Token(payload={}))  # key_fn raises -> the index disables itself
+        index = place._store.key_index(1)
+        assert index.disabled
+        for i in range(500):
+            place.deposit(Token(payload={"k": i}))
+            place.retrieve(1)
+        assert index.disabled
+        assert index._heap == []
+        assert place.peek_by_key(1, 1) is None
+
+    def test_incomparable_keys_met_by_compaction_disable_the_index(self):
+        """Re-heapifying can compare keys that never met on a push; that disables, it does not raise."""
+        index = places_module._KeyIndex(lambda t: t.payload["k"])
+        ready = OrderedDict()
+        # A hand-built heap the pushes could have produced: incomparable keys never compared.
+        index._heap = [(0, 0), ("a", 1)] + [(0, seq) for seq in range(2, 200)]
+        ready[0] = Token(payload={"k": 0})
+        ready[1] = Token(payload={"k": "a"})
+        index.compact(ready)
+        assert index.disabled
+        assert index._heap == []
 
 
 class TestKeyIndexRearm:
