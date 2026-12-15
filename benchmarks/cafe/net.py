@@ -24,6 +24,7 @@ from cafe.stations import eighty_six as _eighty_six
 from cafe.stations import knock_box as _knock_box
 from cafe.stations import mobile_orders as _mobile_orders
 from cafe.stations import pastry_case as _pastry_case
+from cafe.stations import rush_rail as _rush_rail
 from cafe.stations import specials_board as _specials_board
 from cafe.support import dose_band
 from cpnx import PetriNet
@@ -56,6 +57,8 @@ def build_cafe(
     pastry_case: bool = False,
     mobile_orders: bool = False,
     mobile_make_secs: float = 30.0,
+    rush_rail: bool = False,
+    rush_rail_runner: bool = True,
     hazards: bool = False,
 ) -> PetriNet:
     """Wire up the Concurrency Cafe topology and return the (unstarted) [`PetriNet`][cpnx.PetriNet].
@@ -155,6 +158,12 @@ def build_cafe(
             [`cafe.stations.mobile_orders`][cafe.stations.mobile_orders].
         mobile_make_secs: Logical seconds the mobile-order barista needs per drink. Only
             meaningful with `mobile_orders=True`.
+        rush_rail: Add the 🏃 rush rail — a certified-key queue that a FIFO runner also
+            drains, fed by steady arrivals so it stays at one depth for as long as the
+            benchmark likes. See [`cafe.stations.rush_rail`][cafe.stations.rush_rail].
+        rush_rail_runner: Include the rail's FIFO expo runner. `False` leaves the keyed
+            triage barista as its only consumer, the control arm. Only meaningful with
+            `rush_rail=True`.
         hazards: Add the ⚠️ decidability hazards — a gallery of **deliberate
             anti-patterns** that smuggle network/database/clock/randomness reads into
             enabling logic, so the best-effort linter ([`cpnx.linting`][cpnx.lint_callable])
@@ -240,6 +249,10 @@ def build_cafe(
     if mobile_orders:
         net_places += _mobile_orders.places(make_secs=mobile_make_secs)
         net_transitions += _mobile_orders.transitions(work_secs=work_secs)
+
+    if rush_rail:
+        net_places += _rush_rail.places()
+        net_transitions += _rush_rail.transitions(work_secs=work_secs, runner=rush_rail_runner)
 
     if hazards:
         net_places += _hazards.places()

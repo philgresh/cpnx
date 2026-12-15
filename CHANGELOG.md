@@ -19,7 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deposit. Keyed reads keep their `(key, seq)` order. The timed heaps had the same leak in a
   place that always holds some timed token and loses them through `retrieve_specific` (100,000
   entries over 100 live tokens after 100,000 steps); a timed deposit now compacts them under
-  the same bound.
+  the same bound. Measured with the new `benchmarks/bench_rush_rail.py`, on a new opt-in cafe
+  station (`build_cafe(rush_rail=True)`): a keyed queue that a FIFO runner also drains, held
+  at 100 tickets. After 160,000 orders its heap held 32,095 entries (4.4 MiB) and now holds
+  215 (30 KiB). Time per order is unchanged within noise.
 
 ## [0.8.0] — 2026-11-13
 

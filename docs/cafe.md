@@ -100,6 +100,10 @@ comparable. Each exists because there is some engine cost path the base net neve
 
 ::: cafe.stations.mobile_orders
 
+### 🏃 The rush rail — one keyed queue drained two ways
+
+::: cafe.stations.rush_rail
+
 ## ⚠️ Decidability hazards — deliberate anti-patterns
 
 Every station above is deterministic, so the base cafe is **lint-clean**: the best-effort
