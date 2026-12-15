@@ -36,3 +36,4 @@ These project-scoped guidelines apply to all AI agents working on the `cpnx` cod
 
 ## 4. Git & Commits Rules
 *   **Conventional Commits**: When asked to commit something, always construct commit messages using the Conventional Commits specification (e.g. `feat: ...`, `fix: ...`, `docs: ...`, `chore: ...`).
+*   **No review notes in PR descriptions**: A pull request description describes the change as it stands, not how it got there. When you address review findings, do not add sections such as "Review fixes", "Second review fixes" or per-finding P1/P2 lists, and do not annotate figures with which review round they came from. Instead, edit the existing description in place so it stays accurate (design, behaviour, limits, test plan, benchmark numbers), and put the round-by-round detail in commit messages.
