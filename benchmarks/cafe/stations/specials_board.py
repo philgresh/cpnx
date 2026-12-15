@@ -22,7 +22,7 @@ Demonstrates:
        just to place one token. So an uncertified key always falls to `_materialize_pool`'s
        route 3: `place.peek(len(place))` followed by a fresh filter-then-sort in
        `_order_available` (~1431) on *every single firing*. Draining a deep place this way is
-       ≈O(N² log N), against ≈O(N log N) for the certified twin's persistent `(key, seq)` heap.
+       ≈O(N² log N), against ≈O(N log N) for the certified twin's persistent `(key, seq)` index.
     2. **A per-token round trip.** Because the key is uncertified, each token's key is not
        computed inline -- it goes through `_call_expr`, one `ThreadPoolExecutor.submit` +
        `.result(timeout=...)` round trip *per token in the pool*, all while the engine's global

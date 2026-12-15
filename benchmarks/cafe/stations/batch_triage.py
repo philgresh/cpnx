@@ -8,7 +8,7 @@ Cafe role:
 
 Demonstrates:
     The **certified [`InputArc.key`][cpnx.InputArc] fast path** — the shape the persistent
-    `(key, seq)` min-heap on the place exists to serve, and the fixture's
+    `(key, seq)` index on the place exists to serve, and the fixture's
     headline win: draining this queue went from ≈O(N² log N) to ≈O(N log N).
 
     It is deliberately a *different mechanism* from `T_Weigh_And_Grind`'s
@@ -18,7 +18,7 @@ Demonstrates:
     legible.
 
     Because the ordering value is per-token and pure, the engine can compute it
-    once at deposit and keep it in a heap, rather than re-deriving it for the
+    once at deposit and keep it in a sorted index, rather than re-deriving it for the
     whole marking on every firing — which is exactly what an opaque
     `list[Token] -> list[Token]` arc expression could never allow. See
     [ADR 0004](https://github.com/philgresh/cpnx/blob/main/docs/adr/0004-arc-selection-key-filter.md).

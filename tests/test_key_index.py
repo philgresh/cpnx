@@ -19,9 +19,9 @@ That is a real safety property (the index can only ever be a selection hint, nev
 authority on order), but it means the equivalence tests are blind to ordering bugs inside
 the index and only bite when the index returns the wrong *set* — a short read, or one
 omitting an eligible token. The maintenance tests are what actually pin index behaviour;
-mutation-testing the index (reversing the order, rotating the selection, defeating the
-staleness check) fails 6-8 of them and none of the equivalence tests. Both groups are
-needed, for different reasons.
+mutation-testing the index fails them and none of the equivalence tests: making
+`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails 18 tests (#93 §2).
+Both groups are needed, for different reasons.
 """
 
 import math
@@ -54,6 +54,11 @@ def not_hidden(token: Token) -> bool:
 
 
 _MUTABLE: dict[str, int] = {}
+
+
+def desc_key(token: Token) -> object:
+    """Certified per-token key; the payload holds `Desc` values, which define only ``__lt__``."""
+    return token.payload["c"]
 
 
 def uncertified_key(token: Token) -> int:
@@ -547,19 +552,27 @@ class TestKeyIndexRearm:
         place.retrieve_specific([visible])
 
         keyed: list[Token] = []
+        builds: list[int] = []
         real_add = places_module._KeyIndex.add
+        real_build = places_module._KeyIndex.build
 
         def counting_add(self, seq, token):
             keyed.append(token)
             return real_add(self, seq, token)
 
+        def counting_build(self, ready):
+            builds.append(len(ready))
+            return real_build(self, ready)
+
         monkeypatch.setattr(places_module._KeyIndex, "add", counting_add)
+        monkeypatch.setattr(places_module._KeyIndex, "build", counting_build)
         for p in range(20):
             net.deposit("in", Token(payload={"p": p}))
             net.drive_to_quiescence()
         assert len(net.places["out"]) == 20
         assert place.key_index_disabled(id(arc)) is True
-        assert len(keyed) == 20, "each deposit offers its token once; no rebuild re-keys the place"
+        assert len(keyed) == 20, "each deposit offers its token once"
+        assert builds == [], "no rebuild re-keys the place while `hidden` stays"
 
 
 class TestTokenArgCertification:
@@ -800,3 +813,173 @@ class TestSortedKeyIndex:
             assert not index.disabled
             assert len(index) == len(place)
         assert len(index) == 0
+
+
+class Desc(str):
+    """A key type that defines only ``__lt__``, reversed: its inherited ``__gt__`` disagrees."""
+
+    def __lt__(self, other):
+        return str.__gt__(self, other)
+
+
+class TestSortedKeyIndexReviewFixes:
+    """Regressions from the first review of #95."""
+
+    def test_a_key_defining_only_lt_orders_as_sorted_does(self):
+        """Every comparison must be ``<``, as `sorted` and the old heap used, never ``>``."""
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["p"])
+        first = Token(payload={"p": Desc("m")})
+        place.deposit(first)
+        place.retrieve_specific([first])
+        tokens = [Token(payload={"p": Desc(c)}) for c in "azkc"]
+        for token in tokens:
+            place.deposit(token)
+        expected = sorted(tokens, key=lambda t: t.payload["p"])
+        assert [str(t.payload["p"]) for t in expected] == ["z", "k", "c", "a"]
+        assert place.peek_by_key(1, 4) == expected
+
+    def test_a_key_defining_only_lt_drains_as_the_fallback_does(self, monkeypatch):
+        """End to end, the indexed drain fires in the same order as the per-firing sort."""
+
+        def drain(use_index):
+            with monkeypatch.context() as m:
+                if not use_index:
+                    m.setattr(places_module._TokenStore, "peek_by_key", lambda self, i, k, p=None: None)
+                net = PetriNet(max_workers=1)
+                net.add_place(Place("in"))
+                net.add_place(Place("out"))
+                fired: list[str] = []
+                net.add_transition(
+                    Transition(
+                        "t",
+                        inputs=[InputArc("in", key=desc_key)],
+                        outputs=[OutputArc("out")],
+                        action=lambda toks: fired.append(str(toks[0].payload["c"])) or toks,
+                    )
+                )
+                net.deposit("in", Token(payload={"c": Desc("m")}))
+                net.drive_to_quiescence()  # registers the index, then drains `m`
+                for c in "azkcqb":
+                    net.deposit("in", Token(payload={"c": Desc(c)}))
+                net.drive_to_quiescence()
+                return fired
+
+        assert certify(desc_key).certified, "the key must be certified, or the index is never used"
+        assert drain(use_index=True) == drain(use_index=False) == list("mzqkcba")
+
+    def test_a_failed_retrieve_all_leaves_keyed_reads_working(self):
+        """A token deposited twice makes `retrieve_all` raise partway; later reads must not."""
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        twice = Token(payload={"p": 5})
+        place.deposit(Token(payload={"p": 3}))
+        place.deposit(twice)
+        place.deposit(twice)
+        place.deposit(Token(payload={"p": 1}))
+        with pytest.raises(KeyError):
+            place.retrieve_all()
+        index = place._store.key_index(1)
+        ready = place._store._ready
+        served = place.peek_by_key(1, 10)
+        assert served is not None
+        assert served == sorted(ready.values(), key=priority_key)
+        assert len(index) == len(ready)
+        place.deposit(Token(payload={"p": 0}))
+        assert [t.payload["p"] for t in place.peek_by_key(1, 1)] == [0]
+
+    def test_a_failed_retrieve_all_does_not_wedge_the_engine(self):
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        net.add_place(Place("out"))
+        arc = InputArc("in", key=priority_key)
+        net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda t: t))
+        place = net.places["in"]
+        assert net._ensure_key_index(arc, place) is True
+        twice = Token(payload={"p": 0})  # its stale entry sorts first, so every read meets it
+        for token in (Token(payload={"p": 3}), twice, twice, Token(payload={"p": 1})):
+            place.deposit(token)
+        with pytest.raises(KeyError):
+            place.retrieve_all()
+        left = len(place)
+        assert left > 0
+        net.drive_to_quiescence()
+        assert len(net.places["out"]) == left
+        assert len(place) == 0
+
+    def test_a_stale_entry_is_skipped_and_deleted(self):
+        """An entry whose token is gone is never served, and the read removes it."""
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        gone = Token(payload={"p": 0})
+        for token in (gone, Token(payload={"p": 1}), Token(payload={"p": 2})):
+            place.deposit(token)
+        store = place._store
+        del store._ready[store._seq_of.pop(id(gone))]  # bypass every hook, as a failed removal would
+        index = store.key_index(1)
+        assert len(index) == 3
+        assert [t.payload["p"] for t in place.peek_by_key(1, 1)] == [1]
+        assert len(index) == 2
+        assert not index.disabled
+
+    def test_registering_on_a_deep_place_builds_several_sublists(self, monkeypatch):
+        """The engine registers lazily, so a net loaded first takes the constructor's path."""
+        rng = random.Random(7)
+        place = Place("q")
+        tokens = [Token(payload={"p": rng.randrange(40)}) for _ in range(50)]
+        for token in tokens:
+            place.deposit(token)
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 4)
+        place.register_key_index(1, priority_key)
+        entries = place._store.key_index(1)._entries
+        assert len(entries._lists) == 13
+        assert entries._maxes == [sub[-1] for sub in entries._lists]
+        expected = TestSortedKeyIndex._expected
+
+        live = list(tokens)
+        for _ in range(300):
+            if live and rng.random() < 0.5:
+                place.retrieve_specific([live.pop(rng.randrange(len(live)))])
+            else:
+                token = Token(payload={"p": rng.randrange(40)})
+                place.deposit(token)
+                live.append(token)
+            assert list(entries) == expected(place)
+            assert entries._maxes == [sub[-1] for sub in entries._lists]
+            assert len(entries) == len(place)
+
+    def test_removal_falls_back_to_the_scan_when_bisection_raises(self):
+        """NaN can steer bisection into comparing incomparable keys; removal must still work."""
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        tokens = [Token(payload={"k": k}) for k in ((1, "a"), (math.nan, 0), (2, 0), (1, 3))]
+        for token in tokens:
+            place.deposit(token)
+        index = place._store.key_index(1)
+        assert not index.disabled, "every insert compared only comparable keys"
+        place.retrieve_specific([tokens[0]])
+        assert not index.disabled
+        assert len(index) == len(place) == 3
+
+    def test_draining_every_ready_token_clears_the_index(self):
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        place.register_key_index(2, lambda t: -t.payload["p"])
+        for p in range(50):
+            place.deposit(Token(payload={"p": p}))
+        place.retrieve(50)
+        for index_id in (1, 2):
+            index = place._store.key_index(index_id)
+            assert len(index) == 0
+            assert not index._entry_of
+        place.deposit(Token(payload={"p": 7}))
+        assert [t.payload["p"] for t in place.peek_by_key(2, 1)] == [7]
+
+    def test_draining_every_ready_token_clears_a_disabled_index_gate(self):
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        place.deposit(Token(payload={}))  # disables the index and sets `_bad_seq`
+        index = place._store.key_index(1)
+        assert index._bad_seq is not None
+        place.retrieve_all()
+        assert index._bad_seq is None

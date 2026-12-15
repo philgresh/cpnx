@@ -13,8 +13,8 @@ Demonstrates:
     [`cafe.stations.specials_board`][cafe.stations.specials_board] and [`cafe.stations.decaf`][cafe.stations.decaf]
     already cover that ground, and this station's key is fully certified, so it never goes near route 3.
     [`cup_score`][cafe.stations.cupping.cup_score] is pure and closes over nothing mutable, so `_ensure_key_index`
-    (`cpnx.engine`) happily builds the persistent `(key, seq)` heap for it even at `count=4` — the token *pool* read
-    off that heap stays bounded to `binding_search_limit + arc.count`, exactly as
+    (`cpnx.engine`) happily builds the persistent `(key, seq)` index for it even at `count=4` — the token *pool* read
+    off that index stays bounded to `binding_search_limit + arc.count`, exactly as
     `_gather_arc_pools` documents. Reading that cap short would silently truncate the
     candidate set, not merely cost time; this station's whole point is showing what still
     happens even when it is read correctly.
@@ -63,7 +63,7 @@ def cup_score(token: Token) -> tuple[float, float]:
         A **certified per-token key** used at `count > 1`. It reads only the token's own
         `payload` and `created_at` and closes over nothing mutable, so
         `cpnx.certification` proves it closed-world and `_ensure_key_index` (`cpnx.engine`)
-        indexes it with the persistent `(key, seq)` min-heap — the same fast path
+        keeps it in the persistent `(key, seq)` index — the same fast path
         [`cafe.stations.batch_triage.batch_triage_key`][cafe.stations.batch_triage.batch_triage_key] demonstrates at
         `count=1`. This module exists to show that certification alone does not make a keyed, guarded,
         `count > 1` search cheap: the pool this key orders is bounded and cheap to read,

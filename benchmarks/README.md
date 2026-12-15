@@ -174,8 +174,9 @@ cost was a `filter`-then-`key`-sort over the whole eligible pool (`engine._order
 re-run from scratch every firing. **That is now fixed.** Because the per-token
 `InputArc.key` (see [ADR 0004](../docs/adr/0004-arc-selection-key-filter.md)) exposes a
 value to index *on* — which the old opaque `list[Token] -> list[Token]` arc expression never
-did — a **certified** key is now served from a persistent `(key, seq)` min-heap maintained
-on the place across firings, so a firing reads only the leading tokens it can actually
+did — a **certified** key is now served from a persistent `(key, seq)` index maintained
+on the place across firings (a min-heap at the time, a sorted list since
+[#93](https://github.com/philgresh/cpnx/issues/93)), so a firing reads only the leading tokens it can actually
 consume instead of sorting the marking:
 
 | orders | PR 1 (per-firing sort) | PR 2 (key-index) |
