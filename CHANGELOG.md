@@ -25,13 +25,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A key index no longer grows without bound when its place is drained by something else**
-  ([#93](https://github.com/philgresh/cpnx/issues/93) §1). The heap deleted lazily: an entry
-  left only when it reached the top during a keyed read. A token taken by a FIFO `retrieve`,
-  another arc or `retrieve_specific` left its entry, and its key, behind for good, so a place
-  holding a steady 100 tokens held 200,000 entries after 200,000 deposits. The place now
-  deletes a token's entry from every key index whenever a ready token leaves it, so the index
-  always holds exactly the place's ready tokens.
+- **A keyed place drained some other way no longer grows its key index without bound**
+  ([#93](https://github.com/philgresh/cpnx/issues/93), §1). The key index deleted lazily: a
+  consumed token's entry was dropped only when it reached the top of the heap during a keyed
+  read. A place with a keyed arc that was also drained by FIFO `retrieve`, `retrieve_specific`
+  or another arc kept those entries, and their key objects, for good: 200,000 entries over 100
+  live tokens after 200,000 steps, and still 183,111 with a keyed peek on every step. The key
+  index now deletes a token's entry whenever a ready token leaves the place, however it
+  leaves, so it always holds exactly the place's ready tokens (see the sorted key index under
+  **Changed**; this replaces the heap compaction #94 first shipped for it). The engine now
+  re-arms an index it finds disabled even when no selection fault reported it. The timed
+  heaps had the same leak in a place that always holds some timed token and loses them through
+  `retrieve_specific` (100,000 entries over 100 live tokens after 100,000 steps); a timed
+  deposit now compacts them if together they hold more than `2 * live + 64` entries, at
+  amortized O(1) per deposit. Measured with the new `benchmarks/bench_rush_rail.py`, on a new
+  opt-in cafe station (`build_cafe(rush_rail=True)`): a keyed queue that a FIFO runner also
+  drains, held at 100 tickets. After 160,000 orders its heap held 32,095 entries (4.4 MiB); the
+  key index now holds exactly the rail's 100 tickets (14 KiB). Time per order is unchanged
+  within noise.
+
+- **A keyed read that meets two incomparable keys falls back instead of raising.** A heap push
+  compared a new key-index entry only with its ancestors, so two keys that cannot be compared,
+  such as `(1, None)` and `(1, 2.0)`, could both be indexed as siblings. The next keyed read
+  that brought them together raised `TypeError` out of `step()`, `run()` or
+  `drive_to_quiescence()`, skipping `on_error` and the fallback path. A typical trigger is a
+  `key` of `(priority, deadline)` with a `filter` of `deadline is not None` and one token
+  waiting without a deadline. A keyed read now compares no keys at all, and the sorted insert
+  meets such a pair at deposit, where the index disables itself instead of raising; the arc
+  falls back to its per-firing sort, which the filter keeps clear of that token. Over 150
+  random streams of that shape, 32 raised before #94 and none do now.
 
 ## [0.8.0] — 2026-11-13
 

@@ -23,6 +23,7 @@ import time
 
 import pytest
 
+import cpnx.places as places_module
 from cpnx import InputArc, OutputArc, PacedResourcePlace, PetriNet, Transition
 from cpnx.places import Place, _TokenStore
 from cpnx.tokens import AVAILABLE_NOW, Token
@@ -178,6 +179,40 @@ class TestLazyHeapCleanup:
         all_available = store.take_available(len(kept), t_limit=10_000.0)
         assert len(all_available) == len(kept)
         assert [t.payload["i"] for t in all_available] == sorted((t.payload["i"] for t in kept), key=lambda i: 300 - i)
+
+    @pytest.mark.parametrize("boundary_queries", [False, True], ids=["no-reads", "boundary-queries"])
+    def test_heaps_stay_bounded_while_timed_tokens_always_remain(self, boundary_queries):
+        """Issue #93 §1: `_reset_if_untimed` never runs while some timed token is held.
+
+        Losing timed tokens through `retrieve_specific` used to leave every entry behind:
+        100,000 entries over 100 live tokens after 100k steps.
+        """
+        rng = random.Random(0)
+        place = Place("q")
+        store = place._store
+        live: list[Token] = []
+        bound = 2 * 101 + places_module._STALE_ENTRY_SLACK  # compaction runs at deposit, with 101 held
+        rebuilds = 0
+        for step in range(1, 20_001):
+            token = Token(payload={}, available_at=float(step) + rng.random() * 50)
+            before = len(store._matured) + len(store._cooling)
+            place.deposit(token)
+            # A deposit pushes one entry, so a total no larger than before means a rebuild.
+            rebuilds += len(store._matured) + len(store._cooling) <= before
+            live.append(token)
+            if len(live) > 100:
+                place.retrieve_specific([live.pop(rng.randrange(len(live)))], model_time=math.inf)
+            if boundary_queries and step % 3 == 0:
+                store.earliest_cooling_after(float(step))
+            assert len(store._matured) + len(store._cooling) <= bound
+
+        # Amortized O(1): about `live + _STALE_ENTRY_SLACK` deposits pass between rebuilds. The
+        # ceiling allows 10% over that, so compacting without the slack fails too.
+        assert 0 < rebuilds <= 20_000 // (100 + places_module._STALE_ENTRY_SLACK) * 11 // 10
+
+        # Compaction keeps each live entry in its own heap, so reads keep `(available_at, seq)` order.
+        expected = sorted(live, key=lambda t: t.available_at)
+        assert place.retrieve(len(live), model_time=math.inf) == expected
 
 
 def _timed(store: _TokenStore, *times: float) -> list[Token]:

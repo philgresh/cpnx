@@ -14,6 +14,7 @@ python benchmarks/bench_resource_return.py
 python benchmarks/bench_shop_join.py
 python benchmarks/bench_self_join_chain.py
 python benchmarks/bench_key_index.py
+python benchmarks/bench_rush_rail.py
 python benchmarks/consensus/benchmark_consensus.py
 ```
 
@@ -38,6 +39,7 @@ Two tiers:
 | `bench_shop_join.py` | macro | Per-step cost of [#59](https://github.com/philgresh/cpnx/issues/59)'s job-shop net, where workers scale with jobs (one per 130), so both sides of the `resume` join grow with `N`. `drive_to_quiescence` per step, once with the original equality guard and once with `InputArc.join_key` ([ADR 0010](../docs/adr/0010-equi-join-index.md), [ADR 0011](../docs/adr/0011-incremental-join-key-match.md)). The `join_key` column must stay ~flat as `N` doubles. |
 | `bench_self_join_chain.py` | micro | A self-join reading one place with two `join_key` functions over a `manager == id` chain ([#78](https://github.com/philgresh/cpnx/issues/78), [ADR 0011](../docs/adr/0011-incremental-join-key-match.md)): per-call guard-free and guarded probes, `FIRST` firings with and without a guard, and a guard-free probe past a backlog of self-managed keys that fail Hall's condition. Every column must stay ~flat as `N` quadruples. |
 | `bench_key_index.py` | micro + macro | The place key index behind a certified `InputArc.key` ([ADR 0004](../docs/adr/0004-arc-selection-key-filter.md), [#93](https://github.com/philgresh/cpnx/issues/93)). **filter**: a keyed drain, and a single `peek_by_key`, past `R` tokens the arc's `filter` rejects, all keyed below the tokens it takes. **deposit**: `fill` deposits `N` random keys into a keyed place; `fifo` holds a steady `D` tokens, depositing one and FIFO-retrieving one per step, and reports the index's size afterwards, which must equal `D`. |
+| `bench_rush_rail.py` | macro | A certified-key cafe queue that a FIFO runner also drains, held at a steady depth of 100 while up to 160 000 orders pass through it ([#93](https://github.com/philgresh/cpnx/issues/93) §1). Reports the key index's size and memory after the run, plus µs/order, against a keyed-only control. The index must stay near the depth as orders grow: exactly the depth since the sorted index ([#93](https://github.com/philgresh/cpnx/issues/93) §2), within `2 * 100 + 64` under #94's heap compaction. |
 | `bench_cafe_throughput.py` | macro | End-to-end throughput (`us/order`, `us/step`) of the cafe net processing N orders, swept over `N` and the binding regime. Reveals how per-step engine cost scales with marking depth. Single-worker by construction. |
 | `bench_cafe_concurrency.py` | macro | Wall-clock **makespan** against `max_workers`, swept over queue depth and guard regime. The only script here that says anything about parallelism. |
 | `bench_station_costs.py` | macro | µs/order against queue depth for each opt-in station's selection shape (certified vs. uncertified `key`, filter-only, timed×key), plus the arc-ordering and `binding_search_limit` search-budget sweeps. Answers the "Unmeasured combinations" audit below. |
@@ -82,6 +84,7 @@ because there is an engine cost path the base net never touches:
 | `cupping` | 🥄 Cupping table | `count > 1` and the candidate space |
 | `pastry_case` | 🥐 Pastry case | The only `SubstitutionTransition` |
 | `mobile_orders` | 📱 Mobile-order rush | A deep **matured** timed backlog, one clock advance per drink ([#59]) |
+| `rush_rail` | 🏃 Rush rail | A keyed queue also drained FIFO, at a steady depth: stale key-index entries ([#93]) |
 
 Two knobs on `build_cafe` are not stations but are newly sweepable:
 `binding_search_limit` (previously fixed at the engine default) and
@@ -583,9 +586,49 @@ is not in the throughput sweep, so no logical-clock run had ever met a subnet. T
 the subnet's clock *value* (the parent's time never crosses the boundary) while inheriting its
 *regime* (logical vs. wall) — `src/cpnx/engine.py`, regression tests in `tests/test_subnet.py`.
 
+## Stale key-index entries under a mixed drain (`bench_rush_rail.py`)
+
+A certified `key` is served from a `(key, seq)` min-heap that deletes lazily: an entry goes
+stale when its token leaves, and is dropped only when it reaches the top during a keyed read.
+The 🏃 rush rail is the cafe shape where that goes wrong. A triage barista reads the rail by
+key, an expo runner takes the oldest ticket, and steady arrivals hold the rail at 100 tickets.
+The runner's tickets leave stale entries deep in the heap, where keyed reads never reach.
+Before [#93] §1 nothing else removed them. `triage-only` is the control, with no runner.
+
+Linux x86_64, 4 cores, CPython 3.13, one run each. The rail holds 100 tickets throughout, so
+entries above 100 are stale:
+
+| arm | orders | heap entries, before | after | heap KiB, before | after | µs/order, before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| runner | 10 000 | 2 111 | 197 | 296.9 | 27.7 | 343.1 | 358.1 |
+| runner | 40 000 | 8 098 | 218 | 1 138.8 | 30.7 | 352.7 | 346.6 |
+| runner | 160 000 | 32 095 | **215** | 4 513.4 | **30.2** | 342.2 | 345.4 |
+| triage-only | 160 000 | 102 | 102 | 14.3 | 14.3 | 346.2 | 345.9 |
+
+- **Memory: before the fix, the heap grew without bound. Now it stays flat.** Before the fix,
+  the runner arm's heap gained about 0.2 entries per order: about 40% of the runner's tickets
+  stayed stale. At 160 000 orders, 32 000 dead entries over 100 live tokens held 4.4 MiB, and
+  that grows linearly for as long as the cafe stays open. With compaction at `2 * live + 64`
+  entries, the heap stays at about 215 whatever the length of the run.
+- **Time: no change you can measure.** A heap push costs `log` of the heap size, and
+  log₂ 32 000 ≈ 15 against ≈ 8 is a few comparisons next to a ~345 µs firing. The µs/order
+  differences are within this machine's run-to-run noise in both directions. This fix bounds
+  memory; it does not speed anything up.
+- **The timed heaps, also bounded by the fix, do not show this growth in the cafe.** A keyed
+  place holding timed tokens falls back to a full-pool read on every firing (the timed×key
+  residual, [#25]), and that read discards every stale timed entry it passes. They grow when
+  timed tokens leave through `retrieve_specific` and nothing reads the place FIFO or in
+  full. Boundary queries alone do not clear them: with `earliest_cooling_after` called on
+  every third step, 100 live timed tokens left 77,018 stale `_matured` entries after
+  100,000 steps before the fix.
+
+To reproduce the "before" columns, point the script at a checkout without the fix:
+`CPNX_SRC=/path/to/old/src python benchmarks/bench_rush_rail.py`.
+
 [#18]: https://github.com/philgresh/cpnx/issues/18
 [#25]: https://github.com/philgresh/cpnx/issues/25
 [#59]: https://github.com/philgresh/cpnx/issues/59
+[#93]: https://github.com/philgresh/cpnx/issues/93
 
 ## Scope
 
