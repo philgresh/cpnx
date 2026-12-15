@@ -19,7 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   amortized O(1) per deposit, and the heap is emptied whenever the place runs out of ready
   tokens. Keyed reads keep their `(key, seq)` order. A compaction can meet two incomparable
   keys that no push compared; the index then disables itself, as on a push, and the engine
-  now re-arms an index it finds disabled even when no selection fault reported it.
+  now re-arms an index it finds disabled even when no selection fault reported it. The timed
+  heaps had the same leak in a place that always holds some timed token and loses them through
+  `retrieve_specific` (100,000 entries over 100 live tokens after 100,000 steps); a timed
+  deposit now compacts them under the same bound. Measured with the new
+  `benchmarks/bench_rush_rail.py`, on a new opt-in cafe station (`build_cafe(rush_rail=True)`):
+  a keyed queue that a FIFO runner also drains, held at 100 tickets. After 160,000 orders its
+  heap held 32,095 entries (4.4 MiB) and now holds 215 (30 KiB). Time per order is unchanged
+  within noise.
 
 - **A keyed read that meets two incomparable keys falls back instead of raising.** A push
   compares a new key-index entry only with its ancestors, so two keys that cannot be compared,
@@ -29,13 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `key` of `(priority, deadline)` with a `filter` of `deadline is not None` and one token
   waiting without a deadline. The index now disables itself, as it does when a push fails, and
   the arc falls back to its per-firing sort, which the filter keeps clear of that token. Over
-  150 random streams of that shape, 32 raised before this change and none do now. The timed heaps had the same leak in a
-  place that always holds some timed token and loses them through `retrieve_specific` (100,000
-  entries over 100 live tokens after 100,000 steps); a timed deposit now compacts them under
-  the same bound. Measured with the new `benchmarks/bench_rush_rail.py`, on a new opt-in cafe
-  station (`build_cafe(rush_rail=True)`): a keyed queue that a FIFO runner also drains, held
-  at 100 tickets. After 160,000 orders its heap held 32,095 entries (4.4 MiB) and now holds
-  215 (30 KiB). Time per order is unchanged within noise.
+  150 random streams of that shape, 32 raised before this change and none do now.
 
 ## [0.8.0] — 2026-11-13
 

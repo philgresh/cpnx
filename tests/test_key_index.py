@@ -484,13 +484,49 @@ class TestKeyIndexCompaction:
         with pytest.raises(ValueError, match="predicate"):
             place.peek_by_key(1, 1, boom)
         assert not place._store.key_index(1).disabled
+        # The popped entry was pushed back, so the index still serves the token.
+        assert [t.payload["k"] for t in place.peek_by_key(1, 1)] == [(0, 0.0)]
+
+    def test_a_push_back_that_meets_incomparable_keys_disables_instead_of_raising(self, monkeypatch):
+        """Every push and the pop succeed, and only restoring the popped entry fails.
+
+        NaN compares false both ways, so ``(nan, None)`` and ``(nan, 2)`` never get past their
+        first element against each other on the way in. Restoring the popped root compares
+        them on their second elements, ``None`` against ``2``, which raises.
+        """
+        nan = float("nan")
+        place = Place("q")
+        place.register_key_index(1, payload_key)
+        for key in ((nan, None), (1.0, 0), (1.0, 1), (nan, 2)):
+            place.deposit(Token(payload={"k": key}))
+        index = place._store.key_index(1)
+        assert not index.disabled
+
+        pops = []
+        real_pop = places_module._KeyIndex._pop
+
+        def spy_pop(self):
+            entry = real_pop(self)
+            pops.append(entry)
+            return entry
+
+        monkeypatch.setattr(places_module._KeyIndex, "_pop", spy_pop)
+        assert place.peek_by_key(1, 1) is None  # the fallback signal, not a TypeError
+        assert pops and None not in pops, "the failure must come from the push-back, not the pop"
+        assert index.disabled
+        assert len(place) == 4
 
     def test_engine_serves_around_an_incomparable_token_its_filter_rejects(self):
         """A key of ``(priority, deadline)`` and a filter of ``deadline is not None``: a token with
-        no deadline waits forever, and its key cannot be compared with the others. The keyed
-        read meets it while popping, the index disables itself, and the fallback sort, which
-        never sees the filtered token, serves everything else. Every later re-arm meets it
-        again, so this also covers the re-arm path. Nothing may raise out of the engine."""
+        no deadline waits forever, and its key cannot be compared with some of the others.
+
+        The first keyed read meets it while popping, the index disables itself, and the
+        fallback sort, which never sees the filtered token, serves everything else. Each later
+        round deposits one ``(1, 2.0)`` among ``(0, i)`` tokens. The rebuild succeeds, because
+        no push compares ``(1, 2.0)`` with ``(1, None)``, so the engine re-arms the index, and
+        then a keyed read brings the pair together. That read must disable the index again
+        rather than raise out of the engine.
+        """
         net = PetriNet(max_workers=1, seed=1)
         net.add_place(Place("in"))
         net.add_place(Place("out"))
@@ -498,17 +534,39 @@ class TestKeyIndexCompaction:
         net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
         place = net.places["in"]
         net._ensure_key_index(arc, place)
+
+        events: list[tuple[str, bool]] = []
+        real_rearm, real_peek = place.rearm_key_index, place.peek_by_key
+
+        def spy_rearm(index_id):
+            armed = real_rearm(index_id)
+            events.append(("rearm", armed))
+            return armed
+
+        def spy_peek(index_id, k, predicate=None):
+            result = real_peek(index_id, k, predicate)
+            events.append(("declined", result is None and place.key_index_disabled(index_id)))
+            return result
+
+        place.rearm_key_index = spy_rearm
+        place.peek_by_key = spy_peek
+
         waiting = self._stock_sibling_keys_with_a_none(place)
         net.drive_to_quiescence(inline_actions=True)
         assert len(net.places["out"]) == 2
 
-        rng = random.Random(0)
-        for _ in range(4):  # several rounds past the re-arm rate limit
-            for _ in range(100):
-                place.deposit(Token(payload={"k": (rng.randrange(3), float(rng.randrange(5)))}))
+        for _ in range(4):  # each round is past the 64-deposit re-arm rate limit
+            for i in range(100):
+                place.deposit(Token(payload={"k": (1, 2.0) if i == 50 else (0, float(i))}))
             net.drive_to_quiescence(inline_actions=True)
         assert net.places["in"].peek(len(place)) == [waiting]
         assert len(net.places["out"]) == 402
+
+        rearmed = [n for n, event in enumerate(events) if event == ("rearm", True)]
+        assert rearmed, "no re-arm succeeded, so the re-armed read was never exercised"
+        assert all(("declined", True) in events[n + 1 :] for n in rearmed), (
+            "after each successful re-arm, a keyed read should meet the pair and disable the index"
+        )
 
     def test_engine_rearms_an_index_compaction_disabled(self):
         """No selection fault reports this disable, so the engine must notice it on the keyed read.
