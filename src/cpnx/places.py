@@ -37,6 +37,9 @@ _KEY_INDEX_REARM_MIN_DEPOSITS = 64
 _KeyEntry = tuple[object, int]
 """A key-index entry: ``(key, seq)``."""
 
+_entry_seq = operator.itemgetter(1)
+"""The ``seq`` of a `_KeyEntry`, for bisecting a run of tied entries by ``seq`` alone."""
+
 #: Target size of one `_SortedEntries` sublist. A sublist splits in two once it passes twice
 #: this, so an insert or removal shifts at most ``2 * _SORTED_LOAD`` entries.
 _SORTED_LOAD = 1_000
@@ -58,9 +61,12 @@ class _SortedEntries:
     when their tie never reaches ``seq``: a key type with ``__lt__`` but no ``__eq__``
     compares its tuples by key alone.
 
-    Keys need a total order for removal to be fast. A key that orders inconsistently (NaN,
-    or a type whose ``<`` is not a total order) still works, but removing it can fall back
-    to a scan of the whole sequence, under the place lock.
+    Keys need a total order. A key that orders inconsistently (NaN, or a type whose ``<`` is
+    not a total order) never raises here, but bisection cannot see past it: tokens deposited
+    while it sits inside a sublist can be served out of key order, as the min-heap before
+    #93 could serve them, and removing it can fall back to a scan of the whole sequence
+    under the place lock. A NaN *maximum*, the most common case, does not misorder later
+    inserts: `add` appends only an entry that sorts above the last maximum.
     """
 
     __slots__ = ("_lists", "_maxes", "_len")
@@ -88,11 +94,11 @@ class _SortedEntries:
             last = len(maxes) - 1
             at = min(bisect.bisect_right(maxes, entry), last) if last else 0
             sub = self._lists[at]
-            if not entry < maxes[at]:  # not below any entry: `at` is the last sublist
+            if maxes[at] < entry:  # above every entry: `at` is the last sublist
                 sub.append(entry)
-                maxes[at] = entry
-            else:
+            else:  # a tie goes after its equals, since `insort` is `insort_right`
                 bisect.insort(sub, entry)
+            maxes[at] = sub[-1]
             if len(sub) > 2 * _SORTED_LOAD:
                 self._split(at)
         self._len += 1
@@ -125,21 +131,31 @@ class _SortedEntries:
         at = bisect.bisect_left(self._maxes, entry) if len(self._maxes) > 1 else 0
         return at, bisect.bisect_left(self._lists[at], entry)
 
-    def _scan_ties(self, entry: _KeyEntry, at: int, i: int) -> tuple[int, int] | None:
-        """Find *entry* by identity among the entries from ``(at, i)`` on that it does not sort below.
+    def _bisect_right(self, entry: _KeyEntry) -> tuple[int, int]:
+        """Return ``(sublist, index)`` just past the last entry *entry* does not sort below."""
+        at = bisect.bisect_right(self._maxes, entry) if len(self._maxes) > 1 else 0
+        if at == len(self._lists):
+            at -= 1
+            return at, len(self._lists[at])
+        return at, bisect.bisect_right(self._lists[at], entry)
 
-        Those are the entries that compare equal to it, which bisection cannot tell apart: a
-        key type with no ``__eq__`` never reaches ``seq``. ``None`` if *entry* is not among them.
+    def _find_in_ties(self, entry: _KeyEntry, start: tuple[int, int]) -> tuple[int, int] | None:
+        """Find *entry* by ``seq`` in the run of entries that compare equal to it, from *start*.
+
+        A key type with no ``__eq__`` compares tuples by key alone, so its ties never reach
+        ``seq`` and bisection stops at the start of the run. Ties are stored in insertion order,
+        which is ``seq`` order, so after one more bisection for the end of the run, a bisection
+        on ``seq`` alone finds *entry* without calling the key's ``__lt__`` again.
         """
-        lists = self._lists
-        while at < len(lists):
-            sub = lists[at]
-            for j in range(i, len(sub)):
-                held = sub[j]
-                if held is entry:
-                    return at, j
-                if entry < held:
-                    return None
+        seq = entry[1]
+        at, i = start
+        end_at, end_i = self._bisect_right(entry)
+        while at <= end_at:
+            sub = self._lists[at]
+            end = end_i if at == end_at else len(sub)
+            if i < end and sub[end - 1][1] >= seq:
+                j = bisect.bisect_left(sub, seq, i, end, key=_entry_seq)
+                return (at, j) if j < end and sub[j] is entry else None
             at, i = at + 1, 0
         return None
 
@@ -148,12 +164,15 @@ class _SortedEntries:
 
         Bisection lands on *entry* when its key orders consistently (every certified plain
         key), or at the start of a run of entries that compare equal to it, which
-        `_scan_ties` walks. A key that orders inconsistently, such as NaN, can mislead
+        `_find_in_ties` searches by ``seq``. A key that orders inconsistently, such as NaN, can mislead
         bisection or make it compare incomparable entries and raise, so a scan of every entry
         by identity backs both up.
         """
         try:
-            found = self._scan_ties(entry, *self._bisect(entry))
+            at, i = self._bisect(entry)
+            if self._lists[at][i] is entry:
+                return at, i
+            found = self._find_in_ties(entry, (at, i))
             if found is not None:
                 return found
         except Exception:  # a misleading key: fall through to the scan below

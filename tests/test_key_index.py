@@ -20,7 +20,7 @@ authority on order), but it means the equivalence tests are blind to ordering bu
 the index and only bite when the index returns the wrong *set* — a short read, or one
 omitting an eligible token. The maintenance tests are what actually pin index behaviour;
 mutation-testing the index fails them and none of the equivalence tests: making
-`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails 14 tests (#93 §2).
+`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails many of them (#93 §2).
 Both groups are needed, for different reasons.
 """
 
@@ -1023,15 +1023,15 @@ class TestTiesWithoutEq:
     def test_tied_removals_never_fall_back_to_the_full_scan(self, monkeypatch):
         place, tokens = self._place(monkeypatch, 40, lambda i: i % 3)
         misses: list[object] = []
-        real = places_module._SortedEntries._scan_ties
+        searches: list[object] = []
+        real = places_module._SortedEntries._find_in_ties
 
-        def spy(self, entry, at, i):
-            found = real(self, entry, at, i)
-            if found is None:
-                misses.append(entry)
+        def spy(self, entry, start):
+            found = real(self, entry, start)
+            (searches if found is not None else misses).append(entry)
             return found
 
-        monkeypatch.setattr(places_module._SortedEntries, "_scan_ties", spy)
+        monkeypatch.setattr(places_module._SortedEntries, "_find_in_ties", spy)
         rng = random.Random(1)
         live = list(tokens)
         place.retrieve(5)  # FIFO head first
@@ -1040,21 +1040,76 @@ class TestTiesWithoutEq:
             place.retrieve_specific([live.pop(rng.randrange(len(live)))])
             assert place.peek_by_key(1, len(live) + 1) == sorted(live, key=lambda t: t.payload["k"])
         assert misses == []
+        assert searches, "some removals must land mid-run for this to mean anything"
         assert len(place._store.key_index(1)) == 0
 
 
 class TestPartialDrainKeepsTheIndexExact:
-    def test_a_whole_drain_that_raises_leaves_one_entry_per_ready_token(self):
-        """Checked without a read first: reads repair dead entries, which would hide a leak."""
+    @pytest.mark.parametrize(
+        "drain",
+        [
+            pytest.param(lambda place: place.retrieve_all(), id="whole-retrieve_all"),
+            pytest.param(lambda place: place.retrieve(4), id="partial-retrieve"),
+        ],
+    )
+    def test_a_drain_that_raises_leaves_one_entry_per_ready_token(self, drain):
+        """Checked without a read first: reads repair dead entries, which would hide a leak.
+
+        `retrieve_all` takes every ready token and clears the index; `retrieve(4)` leaves one
+        and deletes each entry as it goes. Both must leave the index exact when they raise.
+        """
         place = Place("q")
         place.register_key_index(1, priority_key)
         twice = Token(payload={"p": 5})
         for token in (Token(payload={"p": 3}), twice, twice, Token(payload={"p": 1}), Token(payload={"p": 2})):
             place.deposit(token)
         with pytest.raises(KeyError):
-            place.retrieve_all()
+            drain(place)
         store = place._store
         index = store.key_index(1)
         assert store._ready, "the drain must stop partway for this to mean anything"
         assert len(index) == len(store._ready)
         assert set(index._entry_of) == set(store._ready) == {seq for _, seq in index._entries}
+
+
+class TestNaNDoesNotMisorderLaterDeposits:
+    @pytest.mark.parametrize("make_nan", [lambda: math.nan, lambda: float("nan")], ids=["shared-nan", "distinct-nans"])
+    def test_tokens_deposited_after_a_nan_read_in_key_order(self, make_nan):
+        """A NaN maximum must not turn every later insert into an append (review of #95)."""
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        nan_token = Token(payload={"k": make_nan()})
+        for token in (Token(payload={"k": 5}), Token(payload={"k": 9}), nan_token):
+            place.deposit(token)
+        for k in (1, 2, 3):
+            place.deposit(Token(payload={"k": k}))
+        place.retrieve_specific([nan_token])
+        assert [t.payload["k"] for t in place.peek_by_key(1, 5)] == [1, 2, 3, 5, 9]
+        assert len(place._store.key_index(1)) == len(place) == 5
+
+
+class CountingPrio(Prio):
+    """`Prio` that counts its ``__lt__`` calls."""
+
+    __slots__ = ()
+    calls = 0
+
+    def __lt__(self, other):
+        CountingPrio.calls += 1
+        return self.v < other.v
+
+
+def test_removing_mid_run_ties_costs_log_comparisons():
+    """A removal from the middle of a run of ties bisects on ``seq``, not by walking ``__lt__``."""
+    place = Place("q")
+    place.register_key_index(1, lambda t: t.payload["k"])
+    tokens = [Token(payload={"k": CountingPrio(0)}) for _ in range(5_000)]
+    for token in tokens:
+        place.deposit(token)
+    rng = random.Random(2)
+    for _ in range(20):
+        victim = tokens.pop(rng.randrange(len(tokens)))
+        CountingPrio.calls = 0
+        place.retrieve_specific([victim])
+        assert CountingPrio.calls < 64, f"{CountingPrio.calls} comparisons for one removal"
+    assert place.peek_by_key(1, len(tokens)) == tokens
