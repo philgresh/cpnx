@@ -31,7 +31,7 @@ from cpnx.certification import is_inline_safe
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmarks"))
 
 from cafe import build_cafe  # noqa: E402
-from cafe.stations import batch_triage, cupping, decaf, eighty_six, knock_box, specials_board  # noqa: E402
+from cafe.stations import batch_triage, cupping, decaf, eighty_six, knock_box, rush_rail, specials_board  # noqa: E402
 
 #: Every station flag on ``build_cafe``, with the place and transition it must contribute.
 STATIONS = [
@@ -44,6 +44,7 @@ STATIONS = [
     ("cupping", "P_Sample_Queue", "T_Cupping_Flight"),
     ("pastry_case", "P_Food_Order", "T_Pastry_Case"),
     ("mobile_orders", "P_Mobile_Rail", "T_Make_Mobile_Order"),
+    ("rush_rail", "P_Rush_Rail", "T_Rush_Runner"),
 ]
 
 
@@ -124,6 +125,17 @@ class TestCertificationMatrix:
         assert arc.count > 1, "a flight of one is not a flight — the count>1 path is untested"
         assert is_inline_safe(arc.key) is True
 
+    def test_rush_rail_pairs_a_certified_key_with_a_plain_fifo_arc(self):
+        """The rail must be indexed (a certified key) and also drained another way (a FIFO
+        arc), or it no longer measures stale entries piling up in the key-index heap."""
+        by_name = {t.name: t for t in rush_rail.transitions()}
+        triage_arc = by_name["T_Rush_Triage"].inputs[1]
+        runner_arc = by_name["T_Rush_Runner"].inputs[1]
+        assert triage_arc.place == runner_arc.place == "P_Rush_Rail"
+        assert is_inline_safe(triage_arc.key) is True
+        assert runner_arc.key is None and runner_arc.filter is None
+        assert "T_Rush_Runner" not in {t.name for t in rush_rail.transitions(runner=False)}
+
 
 class TestStationsFire:
     """A station that never fires is worthless as a benchmark fixture, so each one that can
@@ -183,6 +195,33 @@ class TestStationsFire:
         # happens at the small monotonic readings of a freshly booted CI runner.
         assert gaps == pytest.approx([45.0] * 4)
         assert result.ticks >= 5
+
+    @pytest.mark.parametrize("runner", [True, False], ids=["runner", "triage-only"])
+    def test_rush_rail_stays_at_depth_and_keeps_its_index(self, runner):
+        """Each arrival rings one bell and each bell makes one drink, so the rail holds its
+        opening depth throughout. Its tickets must arrive untimed, or the key index declines
+        and the benchmark measures the fallback sort instead of the heap."""
+        depth, arrivals = 20, 300
+        with build_cafe(rush_rail=True, rush_rail_runner=runner, seed=1, max_workers=1) as net:
+            fired: dict[str, int] = {}
+            net.on_transition_fired = lambda name, _secs: fired.__setitem__(name, fired.get(name, 0) + 1)
+            for i in range(depth):
+                net.deposit("P_Rush_Rail", Token(payload={"weight_g": 18.0, "order": i}))
+            opens = time.monotonic() + 1.0
+            for i in range(arrivals):
+                net.deposit(
+                    "P_Rush_Door", Token(payload={"weight_g": 18.0, "order": depth + i}, available_at=opens + i)
+                )
+            net.drive_to_quiescence(inline_actions=True)
+
+            rail = net.places["P_Rush_Rail"]
+            assert len(rail) == depth
+            assert net.places["P_Served"].stats()["absorbed"] == arrivals
+            assert net.places["P_Trash_Can"].stats()["absorbed"] == 0
+            assert fired["T_Rush_Triage"] > 0
+            assert (fired.get("T_Rush_Runner", 0) > 0) is runner
+            index = rail._store.key_index(id(net.transitions["T_Rush_Triage"].inputs[1]))
+            assert index is not None and not index.disabled
 
     def test_keyed_cold_brew_builds_and_still_defers(self):
         """The timed×key residual arm must behave identically to its control — the index

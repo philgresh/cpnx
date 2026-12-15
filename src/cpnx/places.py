@@ -34,6 +34,17 @@ _seq_key = operator.itemgetter(0)
 #: recovery. The re-arm path reads this live, so tests may monkeypatch it.
 _KEY_INDEX_REARM_MIN_DEPOSITS = 64
 
+#: Lazily deleted heaps (`_KeyIndex`, and the `_TokenStore` timed heaps) are checked on each
+#: deposit of their kind and compacted if they hold more than ``2 * live + _STALE_ENTRY_SLACK``
+#: entries. The bound holds right after each such deposit; removals in between can leave a heap
+#: above it until the next one. The slack keeps a small place from compacting on every deposit.
+_STALE_ENTRY_SLACK = 64
+
+
+def _is_bloated(entries: int, live: int) -> bool:
+    """Whether a lazily deleted heap of *entries* entries over *live* tokens is due for compaction."""
+    return entries > 2 * live + _STALE_ENTRY_SLACK
+
 
 class _KeyIndex:
     """A persistent ``(key, seq)`` min-heap over one [`_TokenStore`][]'s ready tokens.
@@ -44,6 +55,20 @@ class _KeyIndex:
     ``seq`` is gone from the store's ready set, and is discarded permanently the first time
     it surfaces. ``seq`` is monotonic and never reused, so a stale entry can never be
     mistaken for a live one.
+
+    **Bounded size.** A peek drops only the stale entries above the live ones it reads, and a
+    keyed place is often drained some other way too (FIFO `Place.retrieve`,
+    `retrieve_specific`, another arc), which leaves its entries behind. Two things bound them:
+
+    - after each untimed deposit the store calls `compact`, which rebuilds the heap from its
+      live entries if it holds more than ``2 * len(ready) + _STALE_ENTRY_SLACK`` of them. The
+      bound holds right after every untimed deposit, at amortized O(1) cost per deposit.
+      Removals between deposits can leave the heap above it, never above its size at the
+      last deposit;
+    - the store empties the heap (`clear`) whenever its ready set becomes empty, so a drained
+      place holds no entries and no key objects, however deep it once was.
+
+    A rebuild keeps every live ``(key, seq)`` entry, so the read order does not change.
 
     Ordering is ``(key, seq)``: ascending key, insertion order within a tie — exactly what
     PR 1's stable ascending sort produced, which is what lets the index be a pure
@@ -75,7 +100,11 @@ class _KeyIndex:
         self._bad_seq: int | None = None
 
     def clear(self) -> None:
-        """Discard every entry, for a store that has just dropped all of its tokens."""
+        """Discard every entry, for a store whose ready set has just become empty.
+
+        Every entry is stale then. The store may still hold timed tokens, which the index
+        never covers.
+        """
         self._heap.clear()
         self._bad_seq = None
 
@@ -95,6 +124,26 @@ class _KeyIndex:
             self.disable()
             return False
         return True
+
+    def compact(self, ready: "OrderedDict[int, Token]") -> None:
+        """Rebuild the heap from its live entries if stale ones have piled up (see class docstring).
+
+        A no-op on a disabled index, which holds no heap. Re-heapifying compares entries that
+        were never compared before, so incomparable keys can surface here even though every
+        push succeeded; that disables the index, as it would on a push, and the deposit does
+        not raise. The engine notices a disabled index the next time a keyed read declines
+        (`PetriNet._read_key_index`) and re-arms it once selection succeeds, as for any
+        other keying failure.
+        """
+        if self.disabled or not _is_bloated(len(self._heap), len(ready)):
+            return
+        live = [entry for entry in self._heap if entry[1] in ready]
+        try:
+            heapq.heapify(live)
+        except Exception:
+            self.disable()
+            return
+        self._heap = live
 
     def disable(self) -> None:
         """Stop serving this index and release its heap. Can be undone by `rearm`."""
@@ -144,6 +193,12 @@ class _KeyIndex:
 
         Entries popped during the scan are pushed back in a ``finally``, so an exception
         out of *predicate* leaves the heap intact for the fallback path to re-derive.
+
+        Popping and pushing back compare entries that no push compared: a push compares a
+        new entry only with its ancestors, so two incomparable keys can both be indexed as
+        siblings. When a comparison raises here, the index disables itself and this returns
+        ``None``, as a push does, so the caller falls back instead of raising. Exceptions
+        from *predicate* still propagate.
         """
         if self.disabled:
             return None
@@ -153,7 +208,9 @@ class _KeyIndex:
         found: list[Token] = []
         try:
             while self._heap and len(found) < k:
-                entry = heapq.heappop(self._heap)
+                entry = self._pop()
+                if entry is None:
+                    return None  # two keys failed to compare; the index disabled itself
                 token = ready.get(entry[1])
                 if token is None:
                     continue  # stale: the token left the ready set — drop the entry for good
@@ -161,9 +218,26 @@ class _KeyIndex:
                 if predicate is None or predicate(token):
                     found.append(token)
         finally:
-            for entry in popped:
+            self._push_back(popped)
+        return None if self.disabled else found
+
+    def _pop(self) -> tuple[object, int] | None:
+        """Pop the least entry, or disable the index and return ``None`` if two keys fail to compare."""
+        try:
+            return heapq.heappop(self._heap)
+        except Exception:
+            self.disable()
+            return None
+
+    def _push_back(self, entries: list[tuple[object, int]]) -> None:
+        """Restore entries `peek_ordered` popped; disable the index if two keys fail to compare."""
+        if self.disabled:
+            return
+        try:
+            for entry in entries:
                 heapq.heappush(self._heap, entry)
-        return found
+        except Exception:
+            self.disable()
 
 
 _JoinEntry = tuple[int, float, int]
@@ -591,7 +665,11 @@ class _TokenStore:
     another. FIFO reads only walk `_matured` then `_cooling` and never move it. Removing the
     last timed token resets both heaps and the split to ``-inf``. Both heaps are
     lazily deleted: an entry is stale once its ``seq`` is no longer in `_cooling_by_seq`
-    (the authoritative membership for every timed token, matured or not). `_seq_of` maps
+    (the authoritative membership for every timed token, matured or not). A place that
+    always holds some timed token never hits that reset, so each timed deposit also checks
+    both heaps (`_compact_timed`) and compacts them if together they hold more than
+    ``2 * len(_cooling_by_seq) + _STALE_ENTRY_SLACK`` entries. Likewise each key index is
+    checked on untimed deposits and emptied once `_ready` is (see `_KeyIndex`). `_seq_of` maps
     ``id(token)`` to its seq for O(1) removal by object identity.
 
     **Ordering contract:** every read yields available tokens in ``(available_at, seq)``
@@ -753,9 +831,11 @@ class _TokenStore:
             self._ready[seq] = token
             for index in self._key_indexes.values():
                 index.add(seq, token)
+                index.compact(self._ready)
         else:
             self._push_timed((token.available_at, seq))
             self._cooling_by_seq[seq] = token
+            self._compact_timed()
         for join_index in self._join_indexes.values():
             join_index.add(seq, token)
 
@@ -774,6 +854,20 @@ class _TokenStore:
         """Restore entries popped by a non-destructive read; see `_push_timed`."""
         for entry in entries:
             self._push_timed(entry)
+
+    def _compact_timed(self) -> None:
+        """Drop stale entries from both timed heaps once they outnumber the live ones (see class docstring).
+
+        Each heap keeps its own live entries, so the `_migrated_to` split and the read order
+        are unchanged. Amortized O(1) per timed deposit.
+        """
+        live = self._cooling_by_seq
+        if not _is_bloated(len(self._matured) + len(self._cooling), len(live)):
+            return
+        self._matured = [entry for entry in self._matured if entry[1] in live]
+        self._cooling = [entry for entry in self._cooling if entry[1] in live]
+        heapq.heapify(self._matured)
+        heapq.heapify(self._cooling)
 
     def _migrate(self, t_limit: float) -> None:
         """Move `_cooling` entries at or before *t_limit* to `_matured`, if time moved forward.
@@ -911,6 +1005,8 @@ class _TokenStore:
             del self._seq_of[id(token)]
             taken.append(token)
             self._unjoin(seq, token)
+        if ready_pairs:
+            self._reset_key_indexes_if_unready()
         remaining = k - len(taken)
         if remaining > 0:
             matured = self._pop_matured_cooling(t_limit, remaining)
@@ -943,6 +1039,8 @@ class _TokenStore:
             if token is None:
                 return
             self._reset_if_untimed()
+        else:
+            self._reset_key_indexes_if_unready()
         self._unjoin(seq, token)
         self._reenable_join_indexes_if_empty()
 
@@ -952,6 +1050,16 @@ class _TokenStore:
             self._cooling.clear()
             self._matured.clear()
             self._migrated_to = -math.inf
+
+    def _reset_key_indexes_if_unready(self) -> None:
+        """Empty every key index once the ready set is empty, so a drained place keeps no stale entries.
+
+        Every entry is stale at that point, and compaction runs only on a deposit, which may
+        never come or may only bring timed tokens. A disabled index already holds nothing.
+        """
+        if not self._ready:
+            for index in self._key_indexes.values():
+                index.clear()
 
     def remove_identity(self, tokens: Iterable[Token]) -> None:
         """Remove each of *tokens* by object identity. Callers must validate presence first."""

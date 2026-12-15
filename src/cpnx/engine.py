@@ -2102,9 +2102,11 @@ class PetriNet:
         #: alternate (`step()` excludes cooling tokens, `is_quiescent()` includes them) — the
         #: latter otherwise cleared and re-armed the latch on every poll.
         self._selection_faulted: dict[tuple[str, str], frozenset[str]] = {}
-        #: ``id(InputArc)`` for arcs whose place key-index disabled itself on a *reported*
-        #: selection fault. The engine re-arms the index (`Place.rearm_key_index`) the next
-        #: time selection succeeds for the arc and discards it here, so the fast path recovers
+        #: ``id(InputArc)`` for arcs whose place key-index disabled itself, recorded on a
+        #: *reported* selection fault or when a keyed read finds the index disabled with no
+        #: fault to report (`_read_key_index`). The engine re-arms the index
+        #: (`Place.rearm_key_index`) the next time selection succeeds for the arc and
+        #: discards it here, so the fast path recovers
         #: once the offending token is gone rather than staying disabled for the life of the
         #: net (issue #34). Empty for a net whose keys never raise, so the healthy path pays
         #: only a set-membership test.
@@ -3703,10 +3705,24 @@ class PetriNet:
         if arc.key is None and arc.filter is None and not arc.consume_all and arc.count == 1:
             return self._fifo_pool(place, t_limit, cap, lazy=lazy)
         if cap is not None and not arc.consume_all and self._ensure_key_index(arc, place):
-            ordered = place.peek_by_key(id(arc), cap, arc.filter)
+            ordered = self._read_key_index(arc, place, cap)
             if ordered is not None:
                 return ordered
         return place.peek(len(place), model_time=t_limit)
+
+    def _read_key_index(self, arc: InputArc, place: Place, cap: int) -> list[Token] | None:
+        """Route 2 of `_materialize_pool`: up to `cap` tokens in key order, or `None` to fall back.
+
+        When the read declines because the index disabled itself, the arc is recorded in
+        `_key_index_disabled_arcs` even with no selection fault to report it. A push or a
+        compaction can meet incomparable keys whose token has since left or is filtered out,
+        and then the fallback sort succeeds. Recording the arc makes that success re-arm the
+        index (`_maybe_rearm_key_index`) rather than leave the arc on the full-pool sort for good.
+        """
+        ordered = place.peek_by_key(id(arc), cap, arc.filter)
+        if ordered is None and id(arc) not in self._key_index_disabled_arcs and place.key_index_disabled(id(arc)):
+            self._key_index_disabled_arcs.add(id(arc))
+        return ordered
 
     def _fifo_pool(self, place: Place, t_limit: float | None, cap: int | None, *, lazy: bool) -> _Pool:
         """Route 1 of `_materialize_pool`: the first `cap` tokens, or `binding_search_limit + 1` for `None`.

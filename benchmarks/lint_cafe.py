@@ -42,6 +42,7 @@ _ALL_LEGIT = dict(
     cupping=True,
     pastry_case=True,
     mobile_orders=True,
+    rush_rail=True,
 )
 
 

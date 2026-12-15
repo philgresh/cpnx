@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A keyed place drained some other way no longer grows its key index without bound**
+  ([#93](https://github.com/philgresh/cpnx/issues/93), §1). The key index deletes lazily: a
+  consumed token's entry was dropped only when it reached the top of the heap during a keyed
+  read. A place with a keyed arc that was also drained by FIFO `retrieve`, `retrieve_specific`
+  or another arc kept those entries, and their key objects, for good: 200,000 entries over 100
+  live tokens after 200,000 steps, and still 183,111 with a keyed peek on every step. Each
+  untimed deposit now compacts the heap if it holds more than `2 * live + 64` entries, at
+  amortized O(1) per deposit, and the heap is emptied whenever the place runs out of ready
+  tokens. Keyed reads keep their `(key, seq)` order. A compaction can meet two incomparable
+  keys that no push compared; the index then disables itself, as on a push, and the engine
+  now re-arms an index it finds disabled even when no selection fault reported it. The timed
+  heaps had the same leak in a place that always holds some timed token and loses them through
+  `retrieve_specific` (100,000 entries over 100 live tokens after 100,000 steps); a timed
+  deposit now compacts them under the same bound. Measured with the new
+  `benchmarks/bench_rush_rail.py`, on a new opt-in cafe station (`build_cafe(rush_rail=True)`):
+  a keyed queue that a FIFO runner also drains, held at 100 tickets. After 160,000 orders its
+  heap held 32,095 entries (4.4 MiB) and now holds 215 (30 KiB). Time per order is unchanged
+  within noise.
+
+- **A keyed read that meets two incomparable keys falls back instead of raising.** A push
+  compares a new key-index entry only with its ancestors, so two keys that cannot be compared,
+  such as `(1, None)` and `(1, 2.0)`, could both be indexed as siblings. The next keyed read
+  that brought them together raised `TypeError` out of `step()`, `run()` or
+  `drive_to_quiescence()`, skipping `on_error` and the fallback path. A typical trigger is a
+  `key` of `(priority, deadline)` with a `filter` of `deadline is not None` and one token
+  waiting without a deadline. The index now disables itself, as it does when a push fails, and
+  the arc falls back to its per-firing sort, which the filter keeps clear of that token. Over
+  150 random streams of that shape, 32 raised before this change and none do now.
+
 ## [0.8.0] — 2026-11-13
 
 ### Changed
