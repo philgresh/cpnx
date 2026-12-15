@@ -62,11 +62,13 @@ class _SortedEntries:
     compares its tuples by key alone.
 
     Keys need a total order. A key that orders inconsistently (NaN, or a type whose ``<`` is
-    not a total order) never raises here, but bisection cannot see past it: tokens deposited
-    while it sits inside a sublist can be served out of key order, as the min-heap before
-    #93 could serve them, and removing it can fall back to a scan of the whole sequence
-    under the place lock. A NaN *maximum*, the most common case, does not misorder later
-    inserts: `add` appends only an entry that sorts above the last maximum.
+    not a total order) never raises here, and removing it can fall back to a scan of the whole
+    sequence under the place lock. Bisection cannot see past such a key, so `add` keeps the
+    very last entry out of its searches and compares with it only to decide whether to go
+    past it. A NaN that is still the last entry, the usual case once it is deposited, so
+    misorders nothing. Once an entry lands after it, or in any other position, a NaN can
+    steer later inserts to the wrong side of it, and those tokens can be served out of key
+    order even after it leaves, as the min-heap before #93 could serve them.
     """
 
     __slots__ = ("_lists", "_maxes", "_len")
@@ -92,16 +94,26 @@ class _SortedEntries:
             maxes.append(entry)
         else:
             last = len(maxes) - 1
-            at = min(bisect.bisect_right(maxes, entry), last) if last else 0
+            at = bisect.bisect_right(maxes, entry, 0, last)  # never consults the last maximum
             sub = self._lists[at]
-            if maxes[at] < entry:  # above every entry: `at` is the last sublist
-                sub.append(entry)
-            else:  # a tie goes after its equals, since `insort` is `insort_right`
-                bisect.insort(sub, entry)
+            sub.insert(self._position(sub, entry), entry)
             maxes[at] = sub[-1]
             if len(sub) > 2 * _SORTED_LOAD:
                 self._split(at)
         self._len += 1
+
+    @staticmethod
+    def _position(sub: "list[_KeyEntry]", entry: _KeyEntry) -> int:
+        """Where *entry* goes in *sub*: after every entry it does not sort below, so after its ties.
+
+        The bisection leaves out *sub*'s last entry, which is compared only to decide whether to
+        go past it. A NaN maximum then cannot steer the search past every real key.
+        """
+        last = len(sub) - 1
+        i = bisect.bisect_right(sub, entry, 0, last)
+        if i == last and not entry < sub[last]:
+            i += 1
+        return i
 
     def _split(self, at: int) -> None:
         """Split the sublist at *at* into two halves."""

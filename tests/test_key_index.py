@@ -56,6 +56,11 @@ def not_hidden(token: Token) -> bool:
 _MUTABLE: dict[str, int] = {}
 
 
+def k_key(token: Token) -> object:
+    """Certified per-token key: payload ``k``, which may be NaN."""
+    return token.payload["k"]
+
+
 def desc_key(token: Token) -> object:
     """Certified per-token key; the payload holds `Desc` values, which define only ``__lt__``."""
     return token.payload["c"]
@@ -1086,6 +1091,64 @@ class TestNaNDoesNotMisorderLaterDeposits:
         place.retrieve_specific([nan_token])
         assert [t.payload["k"] for t in place.peek_by_key(1, 5)] == [1, 2, 3, 5, 9]
         assert len(place._store.key_index(1)) == len(place) == 5
+
+    @pytest.mark.parametrize("make_nan", [lambda: math.nan, lambda: float("nan")], ids=["shared-nan", "distinct-nans"])
+    def test_a_nan_maximum_does_not_steer_a_smaller_insert(self, make_nan):
+        """5, NaN, 1: the search for 1 must not land on the NaN and go past 5."""
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        nan_token = Token(payload={"k": make_nan()})
+        for token in (Token(payload={"k": 5}), nan_token, Token(payload={"k": 1})):
+            place.deposit(token)
+        assert [t.payload["k"] for t in place.peek_by_key(1, 2)] == [1, 5]
+        place.retrieve_specific([nan_token])
+        assert [t.payload["k"] for t in place.peek_by_key(1, 2)] == [1, 5]
+
+    @pytest.mark.parametrize("make_nan", [lambda: math.nan, lambda: float("nan")], ids=["shared-nan", "distinct-nans"])
+    def test_small_keys_after_a_deep_nan_fire_first(self, make_nan):
+        """2,000 ascending keys, a NaN, then 1, 2, 3: the engine fires those three first.
+
+        The NaN is then the last maximum of several sublists' worth of entries, so both the
+        sublist search and the search inside the last sublist used to land on it.
+        """
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        net.add_place(Place("out"))
+        fired: list[float] = []
+        arc = InputArc("in", key=k_key)
+        net.add_transition(
+            Transition(
+                "t",
+                inputs=[arc],
+                outputs=[OutputArc("out")],
+                action=lambda toks: fired.append(toks[0].payload["k"]) or toks,
+            )
+        )
+        place = net.places["in"]
+        assert net._ensure_key_index(arc, place) is True  # register first, so deposits take `add`
+        for k in range(10, 2_010):
+            net.deposit("in", Token(payload={"k": k}))
+        net.deposit("in", Token(payload={"k": make_nan()}))
+        for k in (1, 2, 3):
+            net.deposit("in", Token(payload={"k": k}))
+        assert len(place._store.key_index(id(arc))._entries._lists) > 1
+        assert [t.payload["k"] for t in place.peek_by_key(id(arc), 3)] == [1, 2, 3]
+
+        net.drive_to_quiescence()
+        assert fired[:3] == [1, 2, 3]
+        assert [k for k in fired if k == k] == [1, 2, 3, *range(10, 2_010)]  # NaN may fire anywhere
+
+    def test_small_keys_after_a_deep_nan_read_first_once_it_leaves(self):
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        for k in range(10, 2_010):
+            place.deposit(Token(payload={"k": k}))
+        nan_token = Token(payload={"k": float("nan")})
+        place.deposit(nan_token)
+        for k in (1, 2, 3):
+            place.deposit(Token(payload={"k": k}))
+        place.retrieve_specific([nan_token])
+        assert [t.payload["k"] for t in place.peek_by_key(1, len(place))] == [1, 2, 3, *range(10, 2_010)]
 
 
 class CountingPrio(Prio):
