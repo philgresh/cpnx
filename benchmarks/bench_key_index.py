@@ -90,7 +90,10 @@ def _drain_us_per_firing(rejects: int) -> float:
 
 def _probe_us(rejects: int) -> float:
     place = Place("in")
-    place.register_key_index(1, by_priority, accepted)  # as the engine registers a filtered arc
+    try:
+        place.register_key_index(1, by_priority, accepted)  # as the engine registers a filtered arc
+    except TypeError:  # a checkout whose index takes no filter: every token is indexed
+        place.register_key_index(1, by_priority)
     for i in range(rejects):
         place.deposit(Token(payload={"p": i, "skip": True}))
     place.deposit(Token(payload={"p": rejects}))
