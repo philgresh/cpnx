@@ -13,27 +13,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#93](https://github.com/philgresh/cpnx/issues/93) §2). A certified `InputArc.key` is
   served from an index on the place (`places._KeyIndex`). It was a min-heap over every ready
   token, so a read popped every token the arc's `filter` rejected and pushed it back
-  afterwards, at O(log n) each. Each arc's index now holds only the tokens its `filter`
-  accepts, decided at deposit, in a sorted sequence (`places._SortedEntries`:
-  a list of sorted sublists of up to about 2,000 entries, stdlib-only). A read takes tokens
-  from the front without meeting a rejected one: reading one token with 10,000 rejected ones
-  in the place went from ~7,700 µs to ~0.5 µs, and a keyed drain behind 10,000 rejected
-  tokens from ~7,900 µs to ~120 µs per firing, the same as with none. Because a rejected token
-  is never keyed, a `key` that cannot handle it, or cannot be compared with the others, no
-  longer disables the index; until now that fell back to the per-firing sort without a word.
+  afterwards, at O(log n) each. Each arc's index now leaves out the tokens its `filter`
+  rejects at deposit, which is every token whose answer cannot change (below), and keeps the
+  rest in a sorted sequence (`places._SortedEntries`: a list of sorted sublists of up to
+  about 2,000 entries, stdlib-only). A read takes tokens from the front without meeting a
+  token rejected at deposit: reading one token with 10,000 rejected ones in the place went
+  from ~7,700 µs to ~0.8 µs, and a keyed drain behind 10,000 rejected tokens from ~6,300 µs to
+  ~130 µs per firing, the same as with none. Because such a token is never keyed, a `key`
+  that cannot handle it, or cannot be compared with the others, no longer disables the
+  index; until now that fell back to the per-firing sort without a word.
   Deposits into a keyed place cost a sorted insert instead of a heap push, and each token's
   entry is now deleted when it leaves (below): a deposit costs about 0.4 µs more at 1,000
   tokens and 2 µs more at 100,000. The `(key, seq)` order, ties in insertion order, is
   unchanged, as are the self-disabling on a raising key and the rate-limited re-arm.
   `benchmarks/bench_key_index.py` measures both sides.
 
-  The filter's answer stays live, as it was when every read ran it. A filter that reads a
-  variable rebound later, such as a threshold, rebuilds the index at the next read, once
-  per rebinding, reusing the keys it holds. A token whose payload holds a mutable object,
-  such as a job whose `cancelled` flag flips while it waits, is indexed whatever the filter
-  says, and the filter runs on it at every read, as it did before. So waiting jobs still fire
-  when an earlier one is cancelled, and a token the filter rejected at deposit still fires
-  once it would accept it.
+  The filter's answer stays live, as it was when every read ran it. The index filters a
+  token at deposit only when its answer cannot change: a plain `Token` whose payload holds
+  only immutable values, by exact type (numbers, strings, `datetime` values, `Decimal`,
+  `UUID`, enum members and frozen containers of these), read by a filter whose variables and
+  default arguments are immutable too. Any other token, such as one holding a job whose
+  `cancelled` flag flips while it waits, a `str` subclass with a flag or a `Token` subclass,
+  is indexed whatever the filter says and filtered at every read, as before; so is every
+  token once a variable the filter reads has been rebound, after one rebuild that reuses the
+  keys the index holds. So waiting jobs still fire when an earlier one is cancelled, a token
+  the filter rejected at deposit still fires once it would accept it, and a filter whose
+  limit was `None` serves from the index again once the limit is set.
+
+  `Place.register_key_index` takes the arc's filter as a new `accept` argument, and
+  `Place.peek_by_key` on an index registered with one answers only for that filter (compared
+  with `==`, so a bound method matches): with another predicate, or none, it returns `None`,
+  since the tokens the filter rejected are not in it.
 
   **A `filter` that raises now stops a keyed arc as soon as the token it raises on is
   deposited.** The index runs the filter at deposit, so the raise disables it, and the

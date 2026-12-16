@@ -101,8 +101,9 @@ this change — do not read this ADR as claiming the perf win has landed.
 > index now holds only the ready tokens its `filter` accepts, decided at deposit, so a read
 > never meets a rejected token and a rejected token's key is never computed or compared. The
 > index always holds exactly those tokens. The filter's answer is still live, as it was:
-> the index rebuilds when a variable the filter reads is rebound, and re-runs the filter at
-> read on tokens whose payload holds a mutable object. The heap dropped a dead
+> the index filters a token at deposit only when that answer cannot change, and otherwise
+> (a payload holding a mutable object, or a variable the filter reads rebound) at every
+> read. The heap dropped a dead
 > entry only when a keyed read reached it, so it kept many of the tokens consumed by
 > anything other than the keyed read: about 40% of them in `benchmarks/bench_rush_rail.py`,
 > without bound (#93 §1). The `(key, seq)` order, the self-disabling on a raising key and

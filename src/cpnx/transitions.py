@@ -305,10 +305,17 @@ class InputArc:
                 on a keyed arc it stops the arc as soon as the token it raises on is
                 deposited, even with good tokens ahead of it, and reports once through
                 `on_error` until that token leaves. Unlike `key`, the filter's answer is
-                not fixed at deposit: a keyed arc's index notices when a variable the
-                filter reads is rebound, and re-runs the filter on every read for tokens
-                whose payload holds a mutable object (such as a job with a `cancelled`
-                flag), so such tokens cost what an unindexed filter would.
+                not fixed at deposit. A keyed arc's index filters a token once, at
+                deposit, only when the answer cannot change: the token is a plain `Token`
+                whose payload holds only immutable values (numbers, strings, `bytes`,
+                `None`, `datetime`/`date`/`time`/`timedelta`, `Decimal`, `Fraction`,
+                `UUID`, enum members, and tuples, frozensets and frozen dicts of these, by
+                exact type), and every variable and default argument the filter reads is
+                immutable too. Every other token, such as one whose payload holds a job
+                with a `cancelled` flag, is keyed whatever the filter says and filtered at
+                every read, at what an unindexed filter costs. So is every token from the
+                first rebinding of a variable the filter reads. Checking a payload walks
+                it once per deposit, like building it did.
                 **Same performance warning as `key`** — an uncertified filter is quadratic
                 on a deep place, and (unlike `key`) a certified `key` cannot rescue it.
         join_key: Per-token join key — a pure `Callable[[Token], object]` returning a hashable

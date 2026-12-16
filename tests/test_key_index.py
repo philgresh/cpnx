@@ -25,15 +25,22 @@ mutation-testing the index fails them and none of the equivalence tests: making
 Both groups are needed, for different reasons.
 """
 
+import contextlib
+import dataclasses
+import datetime
+import decimal
+import enum
+import fractions
 import math
 import random
 import sys
 import time
+import uuid
 
 import pytest
 
 import cpnx.places as places_module
-from cpnx.certification import certify
+from cpnx.certification import certify, is_deeply_frozen, read_bindings
 from cpnx.engine import PetriNet
 from cpnx.places import Place
 from cpnx.tokens import Token
@@ -1773,29 +1780,18 @@ def odd_priority(token: Token) -> bool:
 class TestIndexHoldsOnlyAcceptedTokens:
     """An arc's index holds only the ready tokens its `filter` accepts, decided once at deposit."""
 
-    @staticmethod
-    def _counting(fn):
-        # A list, not a rebound int: the index watches the cells its filter reads (`_watch`).
-        calls = [0]
-
-        def counted(token):
-            calls[0] += 1
-            return fn(token)
-
-        return counted, lambda: calls[0]
-
     def test_rejected_tokens_are_not_indexed_and_reads_never_refilter(self):
         place = Place("q")
-        accept, calls = self._counting(even_filter)
-        place.register_key_index(1, priority_key, accept)
-        for p in (5, 2, 9, 4, 0, 7, 6):
-            place.deposit(Token(payload={"p": p}))
-        index = place._store.key_index(1)
-        assert sorted(key for key, _ in index._entries) == [0, 2, 4, 6]
-        assert len(index) == len(index._entry_of) == 4
-        assert calls() == 7, "the filter runs once per deposit"
-        assert [t.payload["p"] for t in place.peek_by_key(1, 10, accept)] == [0, 2, 4, 6]
-        assert calls() == 7, "reads walk only accepted entries and never call the filter"
+        place.register_key_index(1, priority_key, even_filter)
+        with count_calls(even_filter) as calls:
+            for p in (5, 2, 9, 4, 0, 7, 6):
+                place.deposit(Token(payload={"p": p}))
+            index = place._store.key_index(1)
+            assert sorted(key for key, _ in index._entries) == [0, 2, 4, 6]
+            assert len(index) == len(index._entry_of) == 4
+            assert calls[0] == 7, "the filter runs once per deposit"
+            assert [t.payload["p"] for t in place.peek_by_key(1, 10, even_filter)] == [0, 2, 4, 6]
+            assert calls[0] == 7, "reads walk only accepted entries and never call the filter"
 
     @pytest.mark.parametrize("predicate", [None, odd_priority], ids=["none", "another"])
     def test_a_read_for_another_predicate_falls_back(self, predicate):
@@ -1911,6 +1907,32 @@ class _Job:
 
 def job_ready(token: Token) -> bool:
     return token.payload["job"].ready
+
+
+def job_ready_or_absent(token: Token) -> bool:
+    return "job" not in token.payload or token.payload["job"].ready
+
+
+@contextlib.contextmanager
+def count_calls(fn):
+    """Count the calls to the Python function *fn* inside the block, without wrapping it.
+
+    A wrapper that counts would itself read changing state, and the index would then filter
+    every token at read (see `_KeyIndex`), which is not what these tests measure.
+    """
+    calls = [0]
+    code = fn.__code__
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code is code:
+            calls[0] += 1
+
+    previous = sys.getprofile()
+    sys.setprofile(profile)
+    try:
+        yield calls
+    finally:
+        sys.setprofile(previous)
 
 
 class TestFilterAnswersThatChange:
@@ -2033,25 +2055,20 @@ class TestFilterAnswersThatChange:
         assert sorted(keyed) == [0, 1, 2, 3, 4]
         monkeypatch.setattr(sys.modules[__name__], "_THRESHOLD", 7)
         assert [t.payload["p"] for t in place.peek_by_key(1, 10, under_threshold)] == list(range(7))
-        assert sorted(keyed) == [0, 1, 2, 3, 4, 5, 6], "only the newly accepted tokens are keyed"
+        assert place._store.key_index(1)._all_live, "the index filters at read from the first rebinding"
+        assert sorted(keyed) == list(range(8)), "each token is keyed once: the rebuild reuses the keys it held"
 
     def test_only_tokens_with_a_mutable_payload_are_filtered_at_read(self):
-        calls = [0]
-
-        def counted(token: Token) -> bool:
-            calls[0] += 1
-            return "job" not in token.payload or token.payload["job"].ready
-
         place = Place("q")
-        place.register_key_index(1, priority_key, counted)
+        place.register_key_index(1, priority_key, job_ready_or_absent)
         for p in range(6):
             place.deposit(Token(payload={"p": p}))
         place.deposit(Token(payload={"p": 6, "job": _Job(ready=False)}))
         index = place._store.key_index(1)
-        assert len(index._live) == 1
-        before = calls[0]
-        assert [t.payload["p"] for t in place.peek_by_key(1, 10, counted)] == list(range(6))
-        assert calls[0] - before == 1, "the read runs the filter on the one mutable payload only"
+        assert len(index._live) == 1 and not index._all_live
+        with count_calls(job_ready_or_absent) as calls:
+            assert [t.payload["p"] for t in place.peek_by_key(1, 10, job_ready_or_absent)] == list(range(6))
+        assert calls[0] == 1, "the read runs the filter on the one mutable payload only"
 
     def test_a_filter_whose_reads_cannot_be_listed_runs_at_every_read(self):
         class Gate:
@@ -2085,3 +2102,324 @@ class TestFilterAnswersThatChange:
         assert index._live == set(index._entry_of) and len(index._live) == 3
         place.retrieve_all()
         assert index._live == set() == set(index._entry_of)
+
+
+#: Rebound by `TestWatchedFilterEdgeCases`: a global the filter reads that starts unset.
+_BLOCKED: "set[int] | None" = None
+
+#: Rebound by `TestWatchedFilterEdgeCases`: a limit of ``None`` makes the filter raise.
+_LIMIT: "int | None" = None
+
+#: A global that shares its name with the attribute filters read (`t.payload`).
+payload: object = None
+
+
+def not_blocked(token: Token) -> bool:
+    return _BLOCKED is None or token.payload["p"] not in _BLOCKED
+
+
+def under_limit(token: Token) -> bool:
+    return token.payload["p"] < _LIMIT  # TypeError while `_LIMIT` is None
+
+
+class FlagStr(str):
+    """A `str` whose instances carry a mutable flag, so a payload holding one is not frozen."""
+
+    halted = False
+
+
+@dataclasses.dataclass(frozen=True)
+class JobToken(Token):
+    """A `Token` subclass with a field of its own that holds a mutable object."""
+
+    job: object = None
+
+
+class _Colour(enum.Enum):
+    RED = 1
+
+
+def _drive(net: PetriNet) -> list[int]:
+    net.drive_to_quiescence(inline_actions=True)
+    return sorted(t.payload["p"] for t in net.places["out"].tokens)
+
+
+def _keyed_net(filter_fn, errors: "list[Exception] | None" = None, key=priority_key) -> "tuple[PetriNet, InputArc]":
+    net = PetriNet(max_workers=1)
+    net.add_place(Place("in"))
+    net.add_place(Place("out"))
+    if errors is not None:
+        net.on_error = lambda name, exc, tok: errors.append(exc)
+    arc = InputArc("in", key=key, filter=filter_fn)
+    net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
+    return net, arc
+
+
+class _MutableTz(datetime.tzinfo):
+    """A `tzinfo` of the user's own, which may hold state."""
+
+    def utcoffset(self, dt):
+        return datetime.timedelta(0)
+
+
+class TestWatchedFilterEdgeCases:
+    """State a filter reads that can change without a rebinding makes the index filter at read."""
+
+    def test_a_mutable_default_argument_is_filtered_at_read(self):
+        halted: set[int] = set()
+        net, arc = _keyed_net(lambda t, halted=halted: t.payload["p"] not in halted)
+        for p in range(5):
+            net.deposit("in", Token(payload={"p": p}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        assert net.places["in"]._store.key_index(id(arc))._all_live
+        halted.add(0)
+        assert _drive(net) == [1, 2, 3, 4]
+
+    def test_a_set_bound_to_a_global_after_registration_is_filtered_at_read(self, monkeypatch):
+        place = Place("q")
+        place.register_key_index(1, priority_key, not_blocked)
+        for p in range(4):
+            place.deposit(Token(payload={"p": p}))
+        blocked: set[int] = set()
+        monkeypatch.setattr(sys.modules[__name__], "_BLOCKED", blocked)
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, not_blocked)] == [0, 1, 2, 3]
+        blocked.add(0)  # changed in place: no rebinding to see
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, not_blocked)] == [1, 2, 3]
+
+    def test_a_str_subclass_with_a_mutable_flag_is_filtered_at_read(self):
+        net, arc = _keyed_net(lambda t: not t.payload["s"].halted)
+        names = [FlagStr(f"n{p}") for p in range(5)]
+        for p, name in enumerate(names):
+            net.deposit("in", Token(payload={"p": p, "s": name}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        names[0].halted = True
+        assert _drive(net) == [1, 2, 3, 4]
+
+    def test_a_token_subclass_is_filtered_at_read(self):
+        net, arc = _keyed_net(lambda t: t.job.ready)
+        jobs = [_Job() for _ in range(5)]
+        for p, job in enumerate(jobs):
+            net.deposit("in", JobToken(payload={"p": p}, job=job))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        jobs[0].ready = False
+        assert _drive(net) == [1, 2, 3, 4]
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+            datetime.date(2026, 1, 1),
+            datetime.timedelta(seconds=3),
+            decimal.Decimal("1.5"),
+            fractions.Fraction(1, 3),
+            uuid.UUID(int=7),
+            _Colour.RED,
+            (1, ("a", frozenset({2}))),
+        ],
+        ids=["datetime", "date", "timedelta", "Decimal", "Fraction", "UUID", "enum", "nested"],
+    )
+    def test_common_immutable_payload_values_are_filtered_at_deposit(self, value):
+        place = Place("q")
+        place.register_key_index(1, priority_key, even_filter)
+        for p in range(6):
+            place.deposit(Token(payload={"p": p, "v": value}))
+        index = place._store.key_index(1)
+        assert not index._live and len(index) == 3
+
+    @pytest.mark.parametrize(
+        "value",
+        [FlagStr("x"), [1], (1, _Job()), datetime.datetime(2026, 1, 1, tzinfo=_MutableTz())],
+        ids=["str-subclass", "list", "tuple-holding-an-object", "custom-tzinfo"],
+    )
+    def test_is_deeply_frozen_rejects_what_can_change(self, value):
+        assert not is_deeply_frozen(value)
+
+
+class TestReadBindings:
+    """`read_bindings` lists only what a rebinding can change, or gives up."""
+
+    def test_attribute_names_are_not_recorded_as_globals(self):
+        names = {name for _, name, _ in read_bindings(even_filter)}
+        assert "payload" not in names
+
+    def test_globals_closures_and_followed_helpers_are_recorded(self):
+        limit = 3
+
+        def helper(token: Token) -> bool:
+            return token.payload["p"] < _THRESHOLD
+
+        def accept(token: Token) -> bool:
+            return helper(token) and token.payload["p"] < limit
+
+        bindings = read_bindings(accept)
+        assert bindings is not None
+        assert {name for _, name, _ in bindings} >= {"_THRESHOLD"}
+        assert any(name is None and value == 3 for _, name, value in bindings)
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: lambda t, seen=set(): t in seen,
+            lambda: lambda t, *, seen=[]: t in seen,
+            lambda: lambda t: t in _MUTABLE_GLOBAL,
+            lambda: _Gate().accept,
+            lambda: len,
+        ],
+        ids=["set-default", "list-kwdefault", "mutable-global", "method-of-mutable-object", "not-a-function"],
+    )
+    def test_reads_that_can_change_in_place_give_up(self, make):
+        assert read_bindings(make()) is None
+
+    def test_a_module_builtin_counts_as_fixed(self):
+        assert read_bindings(lambda t: math.floor(t.payload["p"]) > 0) is None  # `math` is a module
+        floor = math.floor
+        assert read_bindings(lambda t: floor(t.payload["p"]) > 0) is not None
+
+
+_MUTABLE_GLOBAL: list[int] = []
+
+
+class _Gate:
+    def accept(self, token: Token) -> bool:
+        return True
+
+
+class TestRebindingCost:
+    """A rebinding costs at most one rebuild, and an unrelated one costs none."""
+
+    @staticmethod
+    def _counting_builds(monkeypatch) -> list[int]:
+        builds: list[int] = []
+        original = places_module._KeyIndex.build
+
+        def counting_build(self, ready):
+            builds.append(len(ready))
+            return original(self, ready)
+
+        monkeypatch.setattr(places_module._KeyIndex, "build", counting_build)
+        return builds
+
+    def test_rebinding_a_global_named_like_an_attribute_rebuilds_nothing(self, monkeypatch):
+        builds = self._counting_builds(monkeypatch)
+        place = Place("q")
+        place.register_key_index(1, priority_key, even_filter)
+        module = sys.modules[__name__]
+        for p in range(50):
+            monkeypatch.setattr(module, "payload", {"p": p})
+            place.deposit(Token(payload={"p": p}))
+            place.peek_by_key(1, 1, even_filter)
+        assert len(builds) == 1, "only the registration builds"
+        assert not place._store.key_index(1)._all_live
+
+    def test_a_variable_rebound_every_step_rebuilds_once(self, monkeypatch):
+        builds = self._counting_builds(monkeypatch)
+        place = Place("q")
+        place.register_key_index(1, priority_key, under_threshold)
+        module = sys.modules[__name__]
+        for p in range(50):
+            monkeypatch.setattr(module, "_THRESHOLD", p)
+            place.deposit(Token(payload={"p": p}))
+            assert [t.payload["p"] for t in place.peek_by_key(1, 100, under_threshold)] == list(range(p))
+        assert len(builds) == 2, "the registration, then one switch to filtering at read"
+
+
+class TestFilterFaultsAfterTheChange:
+    def test_a_filter_raising_at_read_is_reported_not_raised(self):
+        """A token filtered at read (a mutable payload) whose filter raises stops the arc and reports once."""
+        errors: list[Exception] = []
+        net, arc = _keyed_net(even_filter, errors, key=k_key)
+        for p in (2, 4):
+            net.deposit("in", Token(payload={"k": p, "p": p, "job": _Job()}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        net.deposit("in", Token(payload={"k": 0, "job": _Job()}))  # even_filter raises KeyError at read
+        assert _drive(net) == []
+        assert len(errors) == 1
+        assert net.places["in"].key_index_disabled(id(arc))
+
+    def test_a_raising_filter_with_a_datetime_payload_is_reported_not_raised(self):
+        errors: list[Exception] = []
+        net, arc = _keyed_net(even_filter, errors, key=k_key)
+        when = datetime.datetime(2026, 1, 1)
+        for p in (2, 4):
+            net.deposit("in", Token(payload={"k": p, "p": p, "at": when}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        net.deposit("in", Token(payload={"k": 0, "at": when}))
+        assert _drive(net) == []
+        assert len(errors) == 1
+
+    def test_a_second_bad_token_is_reported_while_a_rejected_one_waits(self):
+        errors: list[Exception] = []
+        net, arc = _keyed_net(even_filter, errors)
+        net.deposit("in", Token(payload={"p": 1}))  # rejected for good
+        bad = Token(payload={})
+        net.deposit("in", bad)
+        _drive(net)
+        assert len(errors) == 1
+        net.places["in"].retrieve_specific([bad])
+        net.deposit("in", Token(payload={"p": 2}))
+        assert _drive(net) == [2]
+        net.deposit("in", Token(payload={}))
+        net.deposit("in", Token(payload={"p": 4}))
+        _drive(net)
+        assert len(errors) == 2, "the second bad token is a new fault"
+
+    def test_fixing_a_variable_the_filter_raised_on_rearms_the_index(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        place = Place("q")
+        place.register_key_index(1, priority_key, under_limit)
+        for p in range(10):
+            place.deposit(Token(payload={"p": p}))
+        index = place._store.key_index(1)
+        assert index.disabled and index._bad_in_accept
+        assert place.rearm_key_index(1) is False, "nothing has changed yet"
+        monkeypatch.setattr(sys.modules[__name__], "_LIMIT", 4)
+        assert place.rearm_key_index(1) is True
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, under_limit)] == [0, 1, 2, 3]
+
+    def test_a_key_fault_still_waits_for_its_token(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        place = Place("q")
+        place.register_key_index(1, priority_key, under_threshold)
+        place.deposit(Token(payload={"p": 1}))
+        place.deposit(Token(payload={"p": "x"}))  # under_threshold raises TypeError comparing "x" < 5
+        place.deposit(Token(payload={"p": 2}))
+        index = place._store.key_index(1)
+        assert index.disabled and index._bad_in_accept
+        assert place.rearm_key_index(1) is False, "nothing it reads was rebound"
+
+
+class TestOtherReviewFixes:
+    def test_an_interrupted_drop_all_leaves_the_index_disabled(self, monkeypatch):
+        place = Place("q")
+        place.register_key_index(1, priority_key)
+        for p in range(4):
+            place.deposit(Token(payload={"p": p}))
+        real = places_module._TokenStore.drop
+        calls = [0]
+
+        def flaky(self, seq):
+            calls[0] += 1
+            if calls[0] == 3:
+                raise KeyboardInterrupt
+            return real(self, seq)
+
+        monkeypatch.setattr(places_module._TokenStore, "drop", flaky)
+        with pytest.raises(KeyboardInterrupt):
+            place._store.drop_all()
+        assert len(place) == 2
+        assert place.peek_by_key(1, 10) is None, "fall back rather than read 'no tokens'"
+
+    def test_a_bound_method_filter_matches_on_each_access(self):
+        class Gate:
+            def ok(self, token: Token) -> bool:
+                return token.payload["p"] > 0
+
+        gate = Gate()
+        place = Place("q")
+        place.register_key_index(1, priority_key, gate.ok)
+        for p in range(3):
+            place.deposit(Token(payload={"p": p}))
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, gate.ok)] == [1, 2]
+        index = place._store.key_index(1)
+        place.register_key_index(1, priority_key, gate.ok)
+        assert place._store.key_index(1) is index, "re-registering the same method keeps the index"

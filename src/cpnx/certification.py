@@ -45,18 +45,32 @@ un-verifiable callable is reported as ``certified=False`` with a reason.
 *call* time. A certified callable that references a helper by name can, in
 principle, have that name rebound after construction (e.g. ``unittest.mock``)
 to point at uncertified code. AST analysis at construction time cannot see this.
-Rebinding anything a certified callable references is therefore **undefined
+Rebinding a *helper* a certified callable calls is therefore **undefined
 behaviour** — symmetric with the closure-cell immutability rule below and with
 a compiled string expression, both of which are frozen at construction.
+
+Rebinding a *value* it reads (a threshold, a flag) is supported where the engine
+re-evaluates the callable: guards and filters run on every enabling check (ADR
+0006), and a keyed arc's place index watches what its `filter` reads
+(:func:`read_bindings`) and filters at every read once one is rebound. A `key` is
+computed once per token, at deposit, so rebinding what it reads does not re-sort
+tokens already waiting.
 """
 
 import __future__
 
 import ast
 import builtins
+import datetime
+import decimal
+import dis
+import enum
+import fractions
 import inspect
 import sys
 import types
+import uuid
+import zoneinfo
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -155,6 +169,67 @@ def _is_immutable(value: object) -> bool:
     return False
 
 
+#: Value types whose instances cannot change, matched by **exact** type: a subclass can add
+#: mutable attributes (a `str` subclass with a flag), so it is not frozen. Beside the plain
+#: scalars these are the standard library's common immutable value types, which payloads hold
+#: often. A `datetime` or `time` also needs a frozen `tzinfo` (see `is_deeply_frozen`).
+_FROZEN_VALUE_TYPES = frozenset(
+    {
+        int,
+        float,
+        complex,
+        str,
+        bytes,
+        bool,
+        type(None),
+        decimal.Decimal,
+        fractions.Fraction,
+        datetime.date,
+        datetime.datetime,
+        datetime.time,
+        datetime.timedelta,
+        datetime.timezone,
+        uuid.UUID,
+        zoneinfo.ZoneInfo,
+    }
+)
+
+#: The frozen value types with nothing inside to check (a `datetime` has its `tzinfo`).
+_LEAF_TYPES = _FROZEN_VALUE_TYPES - {datetime.datetime, datetime.time}
+
+#: Containers that cannot change, matched by exact type; their members are checked in turn.
+_FROZEN_CONTAINER_TYPES = frozenset({tuple, frozenset, *_FROZEN_MAPPINGS})
+
+
+def is_deeply_frozen(value: object) -> bool:
+    """Whether *value*, and everything it holds, can never change, judged by exact type.
+
+    Stricter than `_is_immutable`, which certification uses and which admits subclasses of the
+    immutable types. An `enum.Enum` member counts when its value does. Iterative, so a deeply
+    nested payload cannot exhaust the stack.
+    """
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        kind = type(current)
+        if kind in _FROZEN_VALUE_TYPES:
+            if kind in (datetime.datetime, datetime.time) and current.tzinfo is not None:  # type: ignore[attr-defined]
+                pending.append(current.tzinfo)  # type: ignore[attr-defined]
+        elif kind in _FROZEN_CONTAINER_TYPES:
+            members = (
+                [*current.keys(), *current.values()]
+                if isinstance(current, _FROZEN_MAPPINGS)
+                else cast("tuple[object, ...]", current)
+            )
+            if not set(map(type, members)) <= _LEAF_TYPES:  # one pass in C for the common flat case
+                pending.extend(members)
+        elif isinstance(current, enum.Enum):
+            pending.append(current.value)
+        else:
+            return False
+    return True
+
+
 #: What `read_bindings` records: ``(holder, name, value)``, where *holder* is a module's globals
 #: with *name* the global read, or a closure cell with *name* ``None``; *value* is what the read
 #: gives now, or `_ABSENT` when there is nothing bound there.
@@ -163,14 +238,22 @@ Binding = tuple[object, "str | None", object]
 #: Stands for "nothing bound" in a `Binding`, so that binding a name later counts as a change.
 _ABSENT = object()
 
+#: The instructions that read a global by name (``LOAD_NAME`` in module-level code).
+_GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
 
-def _code_names(code: types.CodeType) -> set[str]:
-    """Every global or attribute name *code* reads, including in the code of nested comprehensions and lambdas."""
+
+def _global_names(code: types.CodeType) -> set[str]:
+    """Every global name *code* loads, including in the code of nested comprehensions and lambdas.
+
+    Only real global loads count, found with `dis`: ``co_names`` also holds attribute names,
+    and watching a global that merely shares an attribute's name (``payload``) would treat its
+    rebinding as a change.
+    """
     names: set[str] = set()
     pending = [code]
     while pending:
         current = pending.pop()
-        names.update(current.co_names)
+        names.update(ins.argval for ins in dis.get_instructions(current) if ins.opname in _GLOBAL_LOADS)
         pending.extend(const for const in current.co_consts if isinstance(const, types.CodeType))
     return names
 
@@ -183,18 +266,38 @@ def _cell_value(cell: types.CellType) -> object:
         return _ABSENT
 
 
+def _is_followed(value: object) -> bool:
+    """Whether `read_bindings` follows *value* into the code it runs."""
+    return inspect.isfunction(value) or inspect.ismethod(value)
+
+
+def _is_fixed(value: object) -> bool:
+    """Whether a value a callable reads can only change by being rebound.
+
+    True for nothing bound, a deeply frozen value, and a builtin function of a module (such as
+    ``len`` or ``math.floor``). A builtin bound to an object (``[].append``) is not: the object
+    can change.
+    """
+    if value is _ABSENT or is_deeply_frozen(value):
+        return True
+    if isinstance(value, types.BuiltinFunctionType):
+        owner = value.__self__
+        return owner is None or inspect.ismodule(owner)
+    return False
+
+
 def read_bindings(func: Callable) -> "tuple[Binding, ...] | None":
     """The globals and closure cells *func* reads at call time, with their values now.
 
     Follows the functions and methods it can reach through them, as certification does.
     Late binding (see the module docstring) means a certified callable can still give a
     different answer once one of these is rebound; `bindings_unchanged` tells whether that has
-    happened. Attribute names are recorded too, as globals that are usually absent: telling
-    them apart from global reads would need the AST, and a needless entry only costs a lookup.
+    happened.
 
-    Returns ``None`` when the reads cannot all be listed: *func*, or something it reaches, is
-    neither a function nor a method bound to a deeply immutable object, so its answer can change
-    in ways no binding shows.
+    Returns ``None`` when a rebinding is not the only way the answer could change: when *func*,
+    or something it reaches, is neither a function nor a method of a deeply frozen object, or
+    reads a value (a global, a closure variable or a default argument) that could change in
+    place, such as a `set`.
     """
     bindings: list[Binding] = []
     seen: set[int] = set()
@@ -205,25 +308,34 @@ def read_bindings(func: Callable) -> "tuple[Binding, ...] | None":
             continue
         seen.add(id(current))
         if inspect.ismethod(current):
-            if not _is_immutable(current.__self__):
+            if not is_deeply_frozen(current.__self__):
                 return None
             pending.append(current.__func__)
-        elif inspect.isfunction(current):
-            pending.extend(_function_bindings(current, bindings))
-        else:
+            continue
+        if not inspect.isfunction(current):
             return None
+        reached = _function_bindings(current, bindings)
+        if reached is None:
+            return None
+        pending.extend(reached)
     return tuple(bindings)
 
 
-def _function_bindings(func: types.FunctionType, bindings: list[Binding]) -> list[object]:
-    """Append what *func* reads to *bindings*; return the functions and methods among the values."""
+def _function_bindings(func: types.FunctionType, bindings: list[Binding]) -> "list[object] | None":
+    """Append what *func* reads to *bindings*; return the callables to follow.
+
+    ``None`` if it reads a value, its default arguments included, that can change in place.
+    """
     start = len(bindings)
     globals_ = func.__globals__
-    for name in sorted(_code_names(func.__code__)):
-        bindings.append((globals_, name, globals_.get(name, _ABSENT)))
-    for cell in func.__closure__ or ():
-        bindings.append((cell, None, _cell_value(cell)))
-    return [value for _, _, value in bindings[start:] if inspect.isfunction(value) or inspect.ismethod(value)]
+    bindings.extend((globals_, name, globals_.get(name, _ABSENT)) for name in sorted(_global_names(func.__code__)))
+    bindings.extend((cell, None, _cell_value(cell)) for cell in func.__closure__ or ())
+    defaults = [*(func.__defaults__ or ()), *(func.__kwdefaults__ or {}).values()]
+    values = [value for _, _, value in bindings[start:]] + defaults
+    followed = [value for value in values if _is_followed(value)]
+    if len(followed) + sum(map(_is_fixed, values)) < len(values):
+        return None
+    return followed
 
 
 def bindings_unchanged(bindings: "tuple[Binding, ...]") -> bool:
