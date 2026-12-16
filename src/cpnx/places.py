@@ -245,11 +245,27 @@ class _KeyIndex:
     """A persistent ``(key, seq)`` sorted sequence over one [`_TokenStore`][]'s ready tokens.
 
     Each ready token's key is computed exactly once, at deposit (not re-derived per firing),
-    and its entry is deleted **eagerly** when it leaves the ready set: `_entry_of` maps each
-    seq to its entry, and the store calls `discard` on every removal path, as it does for
-    `_JoinIndex`. The index therefore always holds exactly the ready tokens. Reads walk the
+    and its entry is deleted **eagerly** when it leaves the ready set, so the index always
+    holds exactly the ready tokens. `_entry_of` maps each seq to its entry. Reads walk the
     entries in order without changing them (`peek_ordered`). The entries live in a
     `_SortedEntries` (#93).
+
+    **Removal hooks.** Every `_TokenStore` path that removes a ready token must delete its
+    entries through one of three hooks, as it does for `_JoinIndex` through `_unjoin`:
+
+    - `_TokenStore._unkey` for one token (`drop`);
+    - `_TokenStore._unkey_many` for several at once, in one bulk removal (`take_available`,
+      `remove_identity`);
+    - `_TokenStore._clear_key_indexes` when every ready token goes (`take_available` taking
+      them all, `drop_all`).
+
+    A path that removes tokens and can raise partway must still delete the entries of the
+    tokens that already left (see `_TokenStore._take_ready`).
+
+    **Interrupts.** A `BaseException` that is not an `Exception`, such as `KeyboardInterrupt`,
+    can stop a keying, an insert, a removal or a build partway. The index then disables itself
+    before the interrupt propagates, so it never serves entries that disagree with the ready
+    set; reads fall back until it is re-armed.
 
     Ordering is ``(key, seq)``: ascending key, insertion order within a tie — exactly what
     PR 1's stable ascending sort produced, which is what lets the index be a pure
@@ -300,54 +316,80 @@ class _KeyIndex:
             self.disable()
             self._bad_seq = seq
             return False
+        except BaseException:
+            self.disable()  # the token is ready but not indexed (see the class docstring)
+            raise
         try:
             self._entries.add(entry)
+            self._entry_of[seq] = entry
         except Exception:
             self.disable()
             return False
-        self._entry_of[seq] = entry
+        except BaseException:
+            self.disable()
+            raise
         return True
 
     def discard_many(self, seqs: Iterable[int]) -> None:
         """Remove the entries for *seqs* that have one, as `discard` does, in one bulk removal."""
-        entries = [entry for seq in seqs if (entry := self._entry_of.pop(seq, None)) is not None]
         try:
+            entries = [entry for seq in seqs if (entry := self._entry_of.pop(seq, None)) is not None]
             self._entries.remove_many(entries)
         except Exception:
             self.disable()
+        except BaseException:
+            self.disable()
+            raise
 
     def discard(self, seq: int) -> None:
         """Remove the entry for *seq*, if it has one; disable the index if that fails."""
-        entry = self._entry_of.pop(seq, None)
-        if entry is None:
-            return
         try:
-            self._entries.remove(entry)
+            entry = self._entry_of.pop(seq, None)
+            if entry is not None:
+                self._entries.remove(entry)
         except Exception:
             self.disable()
+        except BaseException:
+            self.disable()
+            raise
+
+    def _drop_dead(self, entries: "list[_KeyEntry]") -> None:
+        """Delete *entries*, whose tokens have left, whether or not `_entry_of` still records them."""
+        try:
+            for entry in entries:
+                if self._entry_of.get(entry[1]) is entry:
+                    del self._entry_of[entry[1]]
+            self._entries.remove_many(entries)
+        except Exception:
+            self.disable()
+        except BaseException:
+            self.disable()
+            raise
 
     def build(self, ready: "OrderedDict[int, Token]") -> bool:
         """Replace the entries with one per token in *ready*; return whether the index serves.
 
         Keys every token in *ready* order, stopping at the first that raises (recorded in
         `_bad_seq`), then sorts once, so a rebuild costs one sort rather than an insert per
-        token. A sort that meets incomparable keys disables the index too.
+        token. A sort that meets incomparable keys disables the index too. The index stays
+        disabled until both of its structures are assigned, so an interrupt partway leaves it
+        disabled and empty, never enabled and partly built.
         """
+        self.disable()
         entry_of: dict[int, _KeyEntry] = {}
         for seq, token in ready.items():
             try:
                 entry_of[seq] = (self.key_fn(token), seq)
             except Exception:
-                self.disable()
                 self._bad_seq = seq
                 return False
         try:
             entries = sorted(entry_of.values())
         except Exception:
-            self.disable()
             return False
         self._entries = _SortedEntries(entries)
         self._entry_of = entry_of
+        self.disabled = False
         return True
 
     def disable(self) -> None:
@@ -376,7 +418,6 @@ class _KeyIndex:
         if deposit_clock - self._last_build < _KEY_INDEX_REARM_MIN_DEPOSITS:
             return False
         self._last_build = deposit_clock
-        self.disabled = False
         return self.build(ready)
 
     def peek_ordered(
@@ -396,27 +437,27 @@ class _KeyIndex:
         The walk changes nothing, so a rejected token costs one step and an exception out of
         *predicate* leaves the index intact for the fallback path to re-derive.
 
-        Every removal path deletes a token's entry, even one that raises partway (see
-        `_TokenStore.take_available`), so an entry whose seq is not in *ready* should never
-        exist. As a safeguard, the walk skips any such entry and deletes it afterwards, rather
-        than raising `KeyError` on every later read.
+        Every removal path deletes a token's entry (see the class docstring), so an entry whose
+        seq is not in *ready* should never exist. As a safeguard, the walk skips any such entry
+        and deletes it afterwards (`_drop_dead`), rather than raising `KeyError` on every later
+        read.
         """
         if self.disabled:
             return None
         if k <= 0:
             return []
         found: list[Token] = []
-        missing: list[int] = []
-        for _, seq in self._entries:
-            token = ready.get(seq)
+        dead: list[_KeyEntry] = []
+        for entry in self._entries:
+            token = ready.get(entry[1])
             if token is None:
-                missing.append(seq)
+                dead.append(entry)
             elif predicate is None or predicate(token):
                 found.append(token)
                 if len(found) >= k:
                     break
-        for seq in missing:
-            self.discard(seq)
+        if dead:
+            self._drop_dead(dead)
         return found
 
 
@@ -880,8 +921,8 @@ class _TokenStore:
         no-op, and with a *different* function rebuilds from scratch (an arc's ``key`` may
         be reassigned after construction). Registration back-fills from the tokens already
         present, so an index can be added to a non-empty place. Every path that removes a
-        ready token deletes its entry at once (`_unkey`), so the index never holds a token
-        the place has lost.
+        ready token deletes its entry at once, through one of the removal hooks listed on
+        `_KeyIndex`, so the index never holds a token the place has lost.
         """
         existing = self._key_indexes.get(index_id)
         if existing is not None and existing.key_fn is key_fn:
@@ -1247,16 +1288,24 @@ class _TokenStore:
 
         A timed token's heap entry is left lazily stale (see the class docstring).
         """
+        if self._drop_unkeyed(seq):
+            self._unkey(seq)
+
+    def _drop_unkeyed(self, seq: int) -> bool:
+        """`drop` without the key-index removal; return whether *seq* was a ready token.
+
+        The caller must remove a ready token's key entries itself (see `_KeyIndex`).
+        """
         token = self._ready.pop(seq, None)
-        if token is None:
+        ready = token is not None
+        if not ready:
             token = self._cooling_by_seq.pop(seq, None)
             if token is None:
-                return
+                return False
             self._reset_if_untimed()
-        else:
-            self._unkey(seq)
         self._unjoin(seq, token)
         self._reenable_join_indexes_if_empty()
+        return ready
 
     def _reset_if_untimed(self) -> None:
         """Empty both timed heaps and reset the split once the store holds no timed token."""
@@ -1266,11 +1315,19 @@ class _TokenStore:
             self._migrated_to = -math.inf
 
     def remove_identity(self, tokens: Iterable[Token]) -> None:
-        """Remove each of *tokens* by object identity. Callers must validate presence first."""
-        for token in tokens:
-            seq = self._seq_of.pop(id(token), None)
-            if seq is not None:
-                self.drop(seq)
+        """Remove each of *tokens* by object identity. Callers must validate presence first.
+
+        The ready tokens' key entries go in one bulk removal afterwards (`_unkey_many`), even if
+        the loop stops partway, so each key index still holds exactly the ready tokens.
+        """
+        gone: list[int] = []
+        try:
+            for token in tokens:
+                seq = self._seq_of.pop(id(token), None)
+                if seq is not None and self._drop_unkeyed(seq):
+                    gone.append(seq)
+        finally:
+            self._unkey_many(gone)
 
     def drop_all(self) -> None:
         """Remove every stored token, keeping key-index registrations but not their entries."""

@@ -31,12 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ahead of them, and reports the fault once through `on_error`. With 1,000 lower keys ahead
   of the pair, 0.8.0 fired 975 of them and then raised `TypeError` out of
   `drive_to_quiescence()`; now none fire. A `filter` that rejects one of the pair keeps the
-  arc firing, through the full per-firing sort (see **Fixed**), which costs more than an
-  index read: 121 ms for those 1,001 firings, against 33 ms with the index serving. Store a
-  comparable stand-in in the token itself, such as `math.inf` for a missing deadline, and
-  the index keeps serving. Compare against it with a literal (`deadline < 1e308`), not
-  `math.inf`: a `key` or `filter` that reads the `math` module does not certify, and an
-  uncertified one is never indexed.
+  arc firing (see **Fixed**), but through a full sort of the place on every firing, so a
+  drain costs O(N²) and nothing reports it: draining 1,000 tokens took 112 ms against 35 ms
+  with the index serving, and 10,000 took 13.4 s against 0.45 s. Store a comparable
+  stand-in in the token itself, such as `math.inf` for a missing deadline, and the index
+  keeps serving. Compare against it with a literal (`deadline < 1e308`), not `math.inf`: a
+  `key` or `filter` that reads the `math` module does not certify, and an uncertified one is
+  never indexed. The `InputArc.key` docs now say keys must be comparable even for tokens the
+  filter rejects.
 
 ### Fixed
 

@@ -99,14 +99,20 @@ this change — do not read this ADR as claiming the perf win has landed.
 > replaced it with a sorted sequence (`places._SortedEntries`, a two-level bucketed list,
 > stdlib-only) that the store deletes from eagerly whenever a ready token leaves. A read with
 > a `filter` now walks past rejected tokens without popping and re-pushing them, and the
-> index always holds exactly the place's ready tokens, where the heap kept a dead entry for
-> every token consumed by anything other than the keyed read (#93 §1). The `(key, seq)`
-> order, the self-disabling and the re-arm rate limit are unchanged. The paragraph above is
+> index always holds exactly the place's ready tokens. The heap dropped a dead entry only
+> when a keyed read reached it, so it kept many of the tokens consumed by anything other
+> than the keyed read: about 40% of them in `benchmarks/bench_rush_rail.py`, without bound
+> (#93 §1). The `(key, seq)` order, the self-disabling on a raising key and the re-arm rate
+> limit are unchanged. Incomparable keys are not: the sorted insert meets them at deposit,
+> wherever they sort, so two waiting tokens whose keys cannot be compared stop an unfiltered
+> keyed arc at once and move a filtered one to the full per-firing sort. See the entry
+> "Incomparable keys are now met at deposit" in the release after 0.8.0 in
+> [`CHANGELOG.md`](https://github.com/philgresh/cpnx/blob/main/CHANGELOG.md). The paragraph above is
 > preserved as written because it was true of *this* decision: the split was the
 > prerequisite, and shipping it without the index was the deliberate choice. What the index
 > confirmed is the claim this ADR rests on — that per-token `key` is indexable and an opaque
-> transform is not. It changes no semantics: `_order_available` still re-sorts whatever pool
-> it receives, so the index is a selection hint and never the authority on order, and it
+> transform is not. Apart from incomparable keys, it changes no semantics: `_order_available`
+> still re-sorts whatever pool it receives, so the index is a selection hint and never the authority on order, and it
 > declines to an identical slow path for an uncertified callable, a keying failure, or a
 > place holding timed tokens. See the CHANGELOG entry and `tests/test_key_index.py`.
 

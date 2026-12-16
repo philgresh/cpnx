@@ -20,7 +20,8 @@ authority on order), but it means the equivalence tests are blind to ordering bu
 the index and only bite when the index returns the wrong *set* — a short read, or one
 omitting an eligible token. The maintenance tests are what actually pin index behaviour;
 mutation-testing the index fails them and none of the equivalence tests: making
-`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails many of them.
+`_TokenStore._unkey_many` a no-op, so `retrieve` and `retrieve_specific` (the FIFO drains
+#93 is about, and every engine firing) stop deleting entries, fails dozens of them.
 Both groups are needed, for different reasons.
 """
 
@@ -1439,21 +1440,76 @@ def test_removing_mid_run_ties_costs_log_comparisons(monkeypatch):
 
 
 class TestBulkRemovalWithInconsistentKeys:
-    """A bulk take pays for at most one whole-sequence pass, however many NaN keys it meets."""
+    """A bulk removal pays for at most one whole-sequence pass, however many NaN keys it meets."""
 
-    def test_a_bulk_take_with_nan_keys_filters_once(self, monkeypatch):
+    @staticmethod
+    def _nan_place(monkeypatch, n=2_000):
+        """A keyed place of *n* tokens, 10% with NaN keys, over sublists of at most 16 entries."""
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 8)
         rng = random.Random(4)
         place = Place("q")
         place.register_key_index(1, lambda t: t.payload["k"])
-        for _ in range(2_000):
-            place.deposit(Token(payload={"k": math.nan if rng.random() < 0.1 else rng.random()}))
-        full_scans = record_full_scans(monkeypatch)
-        place.retrieve(1_999)
+        tokens = [Token(payload={"k": math.nan if rng.random() < 0.1 else rng.random()}) for _ in range(n)]
+        for token in tokens:
+            place.deposit(token)
+        return place, tokens
+
+    @staticmethod
+    def _assert_kept_in_order(index, before, ready):
+        """The index holds exactly *before*'s entries for *ready*, in *before*'s order, rechunked."""
+        expected = [entry for entry in before if entry[1] in ready]
+        entries = index._entries
+        assert list(entries) == expected
+        load = places_module._SORTED_LOAD
+        assert entries._lists == [expected[i : i + load] for i in range(0, len(expected), load)]
+        assert entries._maxes == [sub[-1] for sub in entries._lists]
+        assert set(index._entry_of) == set(ready)
+        assert all(index._entry_of[entry[1]] is entry for entry in expected)
+
+    def test_a_bulk_take_with_nan_keys_filters_once_and_keeps_the_rest_in_order(self, monkeypatch):
+        place, _ = self._nan_place(monkeypatch)
         index = place._store.key_index(1)
+        before = list(index._entries)
+        assert len(index._entries._lists) > 100
+        full_scans = record_full_scans(monkeypatch)
+        place.retrieve(1_200)
         assert not index.disabled
-        assert full_scans.count("_scan") == 0
-        assert full_scans.count("_filter_out") <= 1
-        assert len(index) == len(place) == 1
+        assert full_scans == ["_filter_out"], "the take must reach the fallback, once, and never `_scan`"
+        assert len(index) == len(place) == 800
+        self._assert_kept_in_order(index, before, place._store._ready)
+
+    def test_retrieve_specific_with_nan_keys_filters_once_and_keeps_the_rest_in_order(self, monkeypatch):
+        """`retrieve_specific` is the path every engine firing takes tokens by."""
+        place, tokens = self._nan_place(monkeypatch)
+        index = place._store.key_index(1)
+        before = list(index._entries)
+        full_scans = record_full_scans(monkeypatch)
+        place.retrieve_specific(random.Random(9).sample(tokens, 1_200))
+        assert not index.disabled
+        assert full_scans == ["_filter_out"], "the removal must reach the fallback, once, and never `_scan`"
+        assert len(index) == len(place) == 800
+        self._assert_kept_in_order(index, before, place._store._ready)
+
+    def test_a_batch_firing_of_nan_keyed_tokens_filters_once(self, monkeypatch):
+        """One engine firing that consumes many tokens removes them through `retrieve_specific`."""
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 8)
+        rng = random.Random(4)
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        net.add_place(Place("out"))
+        arc = InputArc("in", key=payload_key, count=600)
+        net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
+        place = net.places["in"]
+        assert net._ensure_key_index(arc, place) is True
+        for _ in range(2_000):
+            net.deposit("in", Token(payload={"k": math.nan if rng.random() < 0.1 else rng.random()}))
+        full_scans = record_full_scans(monkeypatch)
+        assert net.step()
+        net.drive_to_quiescence(inline_actions=True)
+        index = place._store.key_index(id(arc))
+        assert "_scan" not in full_scans
+        assert full_scans.count("_filter_out") <= 3, "at most one pass per firing"
+        assert len(index) == len(place)
         assert set(index._entry_of) == set(place._store._ready)
 
     def test_a_bulk_take_with_consistent_keys_never_filters(self, monkeypatch):
@@ -1537,3 +1593,144 @@ class TestIncomparablePairBehindLowerKeys:
         net.drive_to_quiescence(inline_actions=True)
         assert len(net.places["out"]) == 52
         assert errors == []
+
+
+class TestInterruptsLeaveTheIndexSafe:
+    """A `KeyboardInterrupt` partway through keying, building or removing disables the index.
+
+    It must never leave an index that is enabled but disagrees with the ready set: an empty
+    one reads as "no tokens" and stops the net silently, and one with dead entries that
+    `_entry_of` no longer records walks them on every read.
+    """
+
+    @staticmethod
+    def _interrupting_key(at):
+        """A key that raises `KeyboardInterrupt` on its *at*-th call, once."""
+        calls = 0
+
+        def key(token):
+            nonlocal calls
+            calls += 1
+            if calls == at:
+                raise KeyboardInterrupt
+            return token.payload["k"]
+
+        return key
+
+    @staticmethod
+    def _assert_disabled_then_rearms(place, monkeypatch, expected_len):
+        index = place._store.key_index(1)
+        assert index.disabled
+        assert len(index) == 0 and not index._entry_of
+        assert place.peek_by_key(1, 1) is None, "reads must fall back, not answer 'no tokens'"
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        assert place.rearm_key_index(1) is True
+        served = place.peek_by_key(1, expected_len + 1)
+        assert len(served) == len(place) == expected_len
+        assert served == sorted(place._store._ready.values(), key=lambda t: t.payload["k"])
+        assert len(index) == expected_len
+
+    def test_an_interrupted_registration_leaves_the_index_disabled(self, monkeypatch):
+        place = Place("q")
+        for i in range(2_000):
+            place.deposit(Token(payload={"k": (i * 7919) % 2_000}))
+        with pytest.raises(KeyboardInterrupt):
+            place.register_key_index(1, self._interrupting_key(1_500))
+        self._assert_disabled_then_rearms(place, monkeypatch, 2_000)
+
+    def test_an_interrupted_rebuild_leaves_the_index_disabled(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        place = Place("q")
+        key = self._interrupting_key(0)  # never interrupts until re-pointed below
+        place.register_key_index(1, key)
+        poison = Token(payload={})
+        place.deposit(poison)  # KeyError from the key: disables
+        for i in range(100):
+            place.deposit(Token(payload={"k": i}))
+        place.retrieve_specific([poison])
+        index = place._store.key_index(1)
+        index.key_fn = self._interrupting_key(50)
+        with pytest.raises(KeyboardInterrupt):
+            place.rearm_key_index(1)
+        self._assert_disabled_then_rearms(place, monkeypatch, 100)
+
+    @staticmethod
+    def _interrupt_once(monkeypatch, name, after=0):
+        """Make `_SortedEntries.<name>` raise `KeyboardInterrupt` once, after *after* calls."""
+        real = getattr(places_module._SortedEntries, name)
+        calls = 0
+
+        def flaky(self, *args):
+            nonlocal calls
+            calls += 1
+            if calls == after + 1:
+                raise KeyboardInterrupt
+            return real(self, *args)
+
+        monkeypatch.setattr(places_module._SortedEntries, name, flaky)
+
+    @pytest.mark.parametrize(
+        "remove",
+        [
+            pytest.param(lambda place, tokens: place.retrieve(4_990), id="retrieve"),
+            pytest.param(lambda place, tokens: place.retrieve_specific(tokens[5:4_995]), id="retrieve_specific"),
+        ],
+    )
+    def test_an_interrupted_bulk_removal_leaves_the_index_disabled(self, monkeypatch, remove):
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        tokens = [Token(payload={"k": (i * 7919) % 5_000}) for i in range(5_000)]
+        for token in tokens:
+            place.deposit(token)
+        self._interrupt_once(monkeypatch, "_delete_at", after=1_000)
+        with pytest.raises(KeyboardInterrupt):
+            remove(place, tokens)
+        assert len(place) == 10
+        self._assert_disabled_then_rearms(place, monkeypatch, 10)
+
+    def test_an_interrupted_single_removal_leaves_the_index_disabled(self, monkeypatch):
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        for i in range(20):
+            place.deposit(Token(payload={"k": i}))
+        self._interrupt_once(monkeypatch, "remove")
+        store = place._store
+        with pytest.raises(KeyboardInterrupt):
+            store.drop(next(iter(store._ready)))
+        self._assert_disabled_then_rearms(place, monkeypatch, 19)
+
+    def test_an_interrupted_deposit_leaves_the_index_disabled(self, monkeypatch):
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        for i in range(20):
+            place.deposit(Token(payload={"k": i}))
+        self._interrupt_once(monkeypatch, "add")
+        with pytest.raises(KeyboardInterrupt):
+            place.deposit(Token(payload={"k": 99}))
+        self._assert_disabled_then_rearms(place, monkeypatch, 21)
+
+    def test_retrieve_specific_stopped_partway_keeps_the_index_exact(self, monkeypatch):
+        """Tokens that already left lose their entries even when the loop stops partway."""
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        tokens = [Token(payload={"k": i}) for i in range(50)]
+        for token in tokens:
+            place.deposit(token)
+        store = place._store
+        real = places_module._TokenStore._drop_unkeyed
+        calls = 0
+
+        def stop_at_the_tenth(self, seq):
+            nonlocal calls
+            calls += 1
+            if calls == 10:
+                raise KeyboardInterrupt
+            return real(self, seq)
+
+        monkeypatch.setattr(places_module._TokenStore, "_drop_unkeyed", stop_at_the_tenth)
+        with pytest.raises(KeyboardInterrupt):
+            place.retrieve_specific(tokens[:30])
+        index = store.key_index(1)
+        assert not index.disabled
+        assert len(index) == len(store._ready) == 41
+        assert set(index._entry_of) == set(store._ready)
