@@ -21,7 +21,7 @@ the index and only bite when the index returns the wrong *set* — a short read,
 omitting an eligible token. The maintenance tests are what actually pin index behaviour;
 mutation-testing the index fails them and none of the equivalence tests: making
 `_TokenStore._unkey_many` a no-op, so `retrieve` and `retrieve_specific` (the FIFO drains
-#93 is about, and every engine firing) stop deleting entries, fails dozens of them.
+#93 is about, and every engine firing) stop deleting entries, fails about twenty of them.
 Both groups are needed, for different reasons.
 """
 
