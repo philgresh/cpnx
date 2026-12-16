@@ -246,7 +246,9 @@ def transitions(
             the module docstring's open question about how this interacts with the
             parent's own quiescence when it is too tight.
     """
-    kitchen = build_kitchen_subnet(oven_capacity=oven_capacity, oven_pacing_secs=oven_pacing_secs, work_secs=work_secs)
+    kitchen = build_kitchen_subnet(
+        oven_capacity=oven_capacity, oven_pacing_secs=oven_pacing_secs, work_secs=work_secs
+    )
     return [
         SubstitutionTransition(
             name="T_Pastry_Case",

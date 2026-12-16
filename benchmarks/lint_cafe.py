@@ -81,10 +81,8 @@ def _lint_report(title: str, **flags) -> int:
             print(f"  [HIT] {label}  <- {detail}")
         else:
             print(f"  [ok ] {label}")
-    print(
-        f"\n  transitions={len(net.transitions)}  selection callables={len(callables)}  "
-        f"flagged={flagged}  construction warnings={warned}"
-    )
+    print(f"\n  transitions={len(net.transitions)}  selection callables={len(callables)}  "
+          f"flagged={flagged}  construction warnings={warned}")
     verdict = "CLEAN — no trouble spots." if flagged == 0 else f"{flagged} trouble spot(s) flagged."
     print(f"  => {verdict}\n")
     return flagged
@@ -144,8 +142,6 @@ if __name__ == "__main__":
     _lint_report("PART B — cafe with ⚠️ decidability hazards enabled", **_ALL_LEGIT, hazards=True)
     _loyalty_demo()
     _randomorg_demo()
-    print(
-        "Summary: base cafe is lint-clean" if clean == 0 else "Summary: base cafe HAS findings (!)",
-        "· hazards are flagged · network hazard runs against a local mock",
-        "(random.org draw is opt-in via CPNX_DEMO_RANDOM_ORG).",
-    )
+    print("Summary: base cafe is lint-clean" if clean == 0 else "Summary: base cafe HAS findings (!)",
+          "· hazards are flagged · network hazard runs against a local mock",
+          "(random.org draw is opt-in via CPNX_DEMO_RANDOM_ORG).")

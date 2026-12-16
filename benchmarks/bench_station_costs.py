@@ -129,10 +129,8 @@ def run_selection_table() -> None:
                 baseline[depth] = us
         growth = cells[-1] / cells[0]
         print(f"{regime:<16}" + "".join(f"{c:>12.1f}" for c in cells) + f"{growth:>9.1f}x")
-    print(
-        f"\n(depth ladder {DEPTHS[0]}->{DEPTHS[-1]} is {DEPTHS[-1] // DEPTHS[0]}x; "
-        "'growth' is last÷first — ~1x means the drain is linear in N)"
-    )
+    print(f"\n(depth ladder {DEPTHS[0]}->{DEPTHS[-1]} is {DEPTHS[-1] // DEPTHS[0]}x; "
+          "'growth' is last÷first — ~1x means the drain is linear in N)")
     print("\nRatio vs. `batch_triage` (the certified-key control, route 2):")
     for regime in SELECTION_REGIMES:
         if regime == "batch_triage":

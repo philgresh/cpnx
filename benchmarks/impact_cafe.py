@@ -80,9 +80,8 @@ def _part_a(net) -> None:
         impact = net.trace_impact(name)
         print(f"  {name}  ({why})")
         print(f"    impacted places      ({len(impact.places):>2}): {', '.join(sorted(impact.places)) or '—'}")
-        print(
-            f"    impacted transitions ({len(impact.transitions):>2}): {', '.join(sorted(impact.transitions)) or '—'}"
-        )
+        print(f"    impacted transitions ({len(impact.transitions):>2}): "
+              f"{', '.join(sorted(impact.transitions)) or '—'}")
         print(f"    origin excluded from its own radius: {name not in impact.transitions}\n")
 
 
@@ -103,17 +102,13 @@ def _part_b(net) -> None:
     for colors, label in scopes:
         impact = net.trace_impact(origin, colors=colors)
         shown = "None" if colors is None else "{" + ", ".join(sorted(colors)) + "}"
-        print(
-            f"  colors={shown:<16} -> {len(impact.places)} place(s), "
-            f"{len(impact.transitions)} transition(s)   [{label}]"
-        )
+        print(f"  colors={shown:<16} -> {len(impact.places)} place(s), "
+              f"{len(impact.transitions)} transition(s)   [{label}]")
     universal = net.trace_impact(origin)
     pruned = net.trace_impact(origin, colors={"nonexistent"})
-    print(
-        f"\n  radius shrank from {len(universal.transitions)} transitions to "
-        f"{len(pruned.transitions)}: the disjoint colour is a strict subset "
-        f"({pruned.transitions < universal.transitions}).\n"
-    )
+    print(f"\n  radius shrank from {len(universal.transitions)} transitions to "
+          f"{len(pruned.transitions)}: the disjoint colour is a strict subset "
+          f"({pruned.transitions < universal.transitions}).\n")
 
 
 def _part_c(net) -> None:
@@ -133,6 +128,9 @@ if __name__ == "__main__":
     _part_a(cafe)
     _part_b(cafe)
     _part_c(cafe)
-    print("Summary: each hazard's forward blast radius is bounded by the net's static topology · colour")
-    print("declarations prune it (a cone-of-influence reduction) · risk_report fuses the linter's")
-    print("'which transitions reach outside the decidable core' with the tracer's 'how far can each spread'.")
+    print("Summary: each hazard's forward blast radius is bounded by the net's static "
+          "topology · colour")
+    print("declarations prune it (a cone-of-influence reduction) · risk_report fuses "
+          "the linter's")
+    print("'which transitions reach outside the decidable core' with the tracer's "
+          "'how far can each spread'.")
