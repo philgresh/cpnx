@@ -21,20 +21,19 @@ Demonstrates:
     would be wrong — if the filter rejects every one of those `cap` tokens while an
     eligible token sits deeper in the index, the arc would silently under-select and the
     transition would report itself disabled even though a valid binding exists. There
-    are only two correct arrangements: the filter runs at pop time so the scan can
-    continue past rejected tokens (which requires the filter to be inline-safe), or the
-    index is not consulted at all. There is no third option that lets a certified key
-    partially help — which is why this station's `filter` disqualifies the arc even
-    though its `key` alone would qualify.
+    are only two correct arrangements: the index runs the filter itself, at deposit, and
+    holds only the tokens it accepts (which requires the filter to be inline-safe, since
+    deposits cannot wait on the executor), or the index is not consulted at all. There
+    is no third option that lets a certified key partially help — which is why this
+    station's `filter` disqualifies the arc even though its `key` alone would qualify.
 
     The user-facing shape of this bug is "I certified my key and got no speedup", and
     this station is that report's minimal reproducer. Its A/B partner is
     [`cafe.stations.batch_triage`][cafe.stations.batch_triage], which reuses the exact same key with no filter at all
-    and *does* get indexed. Note also the selectivity interaction: because a rejected
-    token stays in the index and the scan simply continues past it, a highly selective
-    filter degrades this arc toward a full ordered walk of the place on every firing —
-    so a *long* 86 board is worse for this station than a short one, on top of the
-    baseline cost of not being indexed at all.
+    and *does* get indexed. Note also the selectivity interaction: unindexed, this arc
+    runs the filter over the whole place on every firing, so a *long* 86 board is worse
+    for this station than a short one, on top of the baseline cost of not being indexed
+    at all. A certified filter avoids both: the index never holds a token it rejects.
 """
 
 from cafe.stations.batch_triage import batch_triage_key

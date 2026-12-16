@@ -7,36 +7,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A keyed arc with a `filter` no longer reads past the tokens it rejects**
+  ([#93](https://github.com/philgresh/cpnx/issues/93) §2). A certified `InputArc.key` is
+  served from an index on the place (`places._KeyIndex`). It was a min-heap over every ready
+  token, so a read popped every token the arc's `filter` rejected and pushed it back
+  afterwards, at O(log n) each. Each arc's index now leaves out the tokens its `filter`
+  rejects at deposit, which is every token whose answer cannot change (below), and keeps the
+  rest in a sorted sequence (`places._SortedEntries`: a list of sorted sublists of up to
+  about 2,000 entries, stdlib-only). A read takes tokens from the front without meeting a
+  token rejected at deposit: reading one token with 10,000 rejected ones in the place went
+  from ~7,700 µs to ~0.8 µs, and a keyed drain behind 10,000 rejected tokens from ~6,300 µs to
+  ~130 µs per firing, the same as with none. Because such a token is never keyed, a `key`
+  that cannot handle it, or cannot be compared with the others, no longer disables the
+  index; until now that fell back to the per-firing sort without a word.
+  Deposits into a keyed place cost a sorted insert instead of a heap push, and each token's
+  entry is now deleted when it leaves (below): a deposit costs about 0.4 µs more at 1,000
+  tokens and 2 µs more at 100,000. The `(key, seq)` order, ties in insertion order, is
+  unchanged, as are the self-disabling on a raising key and the rate-limited re-arm.
+  `benchmarks/bench_key_index.py` measures both sides.
+
+  The filter's answer stays live, as it was when every read ran it. The index filters a
+  token at deposit only when its answer cannot change: a plain `Token` whose payload holds
+  only immutable values, by exact type (numbers, strings, `datetime` values, `Decimal`,
+  `UUID`, enum members and frozen containers of these), read by a filter whose variables and
+  default arguments are immutable too. Any other token, such as one holding a job whose
+  `cancelled` flag flips while it waits, a `str` subclass with a flag or a `Token` subclass,
+  is indexed whatever the filter says and filtered at every read, as before; so is every
+  token once a variable the filter reads has been rebound, after one rebuild that reuses the
+  keys the index holds. So waiting jobs still fire when an earlier one is cancelled, a token
+  the filter rejected at deposit still fires once it would accept it, and a filter whose
+  limit was `None` serves from the index again once the limit is set.
+
+  `Place.register_key_index` takes the arc's filter as a new `accept` argument, and
+  `Place.peek_by_key` on an index registered with one answers only for that filter (compared
+  with `==`, so a bound method matches): with another predicate, or none, it returns `None`,
+  since the tokens the filter rejected are not in it.
+
+  **A `filter` that raises now stops a keyed arc as soon as the token it raises on is
+  deposited.** The index runs the filter at deposit, so the raise disables it, and the
+  per-firing sort that takes over meets the same token, reports once through `on_error`, and
+  leaves the arc unsatisfiable until the token leaves, as the `InputArc.filter` docs have
+  always said. With five good tokens ahead of one the filter raises on, 0.8.0 fired the five
+  and then raised `KeyError` out of `drive_to_quiescence()`; now none fire.
+
+  **Incomparable keys among the accepted tokens are now met at deposit.** A sorted insert
+  compares a new key with its neighbours, wherever it sorts, so two waiting tokens whose keys
+  cannot be compared, such as `(9, None)` and `(9, 2.0)`, disable the index as soon as the
+  second is deposited, if the arc's `filter` accepts both (or it has none). The heap met such
+  a pair only once a read got that deep. The per-firing sort that takes over meets the pair
+  too, so the arc stops while both wait, even with lower keys ahead of them, and reports the
+  fault once through `on_error`. With 1,000 lower keys ahead of the pair, 0.8.0 fired 975 of
+  them and then raised `TypeError` out of `drive_to_quiescence()`; now none fire. A `filter`
+  that rejects one of the pair keeps it out of the index, which then keeps serving. So does a
+  comparable stand-in stored in the token itself, such as `math.inf` for a missing deadline.
+  Compare against it with a literal (`deadline < 1e308`), not `math.inf`: a `key` or
+  `filter` that reads the `math` module does not certify, and an uncertified one is never
+  indexed. The `InputArc.key` docs now say a key must order every token the filter accepts.
+
 ### Fixed
 
 - **A keyed place drained some other way no longer grows its key index without bound**
-  ([#93](https://github.com/philgresh/cpnx/issues/93), §1). The key index deletes lazily: a
+  ([#93](https://github.com/philgresh/cpnx/issues/93), §1). The key index deleted lazily: a
   consumed token's entry was dropped only when it reached the top of the heap during a keyed
   read. A place with a keyed arc that was also drained by FIFO `retrieve`, `retrieve_specific`
   or another arc kept those entries, and their key objects, for good: 200,000 entries over 100
-  live tokens after 200,000 steps, and still 183,111 with a keyed peek on every step. Each
-  untimed deposit now compacts the heap if it holds more than `2 * live + 64` entries, at
-  amortized O(1) per deposit, and the heap is emptied whenever the place runs out of ready
-  tokens. Keyed reads keep their `(key, seq)` order. A compaction can meet two incomparable
-  keys that no push compared; the index then disables itself, as on a push, and the engine
-  now re-arms an index it finds disabled even when no selection fault reported it. The timed
+  live tokens after 200,000 steps, and still 183,111 with a keyed peek on every step. The key
+  index now deletes a token's entry whenever a ready token leaves the place, however it
+  leaves, so it always holds exactly the ready tokens it covers (see the sorted key index
+  under **Changed**). The engine now re-arms an index it finds disabled even when no selection
+  fault reported it. The timed
   heaps had the same leak in a place that always holds some timed token and loses them through
   `retrieve_specific` (100,000 entries over 100 live tokens after 100,000 steps); a timed
-  deposit now compacts them under the same bound. Measured with the new
-  `benchmarks/bench_rush_rail.py`, on a new opt-in cafe station (`build_cafe(rush_rail=True)`):
-  a keyed queue that a FIFO runner also drains, held at 100 tickets. After 160,000 orders its
-  heap held 32,095 entries (4.4 MiB) and now holds 215 (30 KiB). Time per order is unchanged
+  deposit now compacts them if together they hold more than `2 * live + 64` entries, at
+  amortized O(1) per deposit. Measured with the new `benchmarks/bench_rush_rail.py`, on a new
+  opt-in cafe station (`build_cafe(rush_rail=True)`): a keyed queue that a FIFO runner also
+  drains, held at 100 tickets. After 160,000 orders its heap held 32,095 entries (4.4 MiB); the
+  key index now holds exactly the rail's 100 tickets (14 KiB). Time per order is unchanged
   within noise.
 
-- **A keyed read that meets two incomparable keys falls back instead of raising.** A push
-  compares a new key-index entry only with its ancestors, so two keys that cannot be compared,
+- **A keyed read that meets two incomparable keys falls back instead of raising.** A heap push
+  compared a new key-index entry only with its ancestors, so two keys that cannot be compared,
   such as `(1, None)` and `(1, 2.0)`, could both be indexed as siblings. The next keyed read
   that brought them together raised `TypeError` out of `step()`, `run()` or
   `drive_to_quiescence()`, skipping `on_error` and the fallback path. A typical trigger is a
   `key` of `(priority, deadline)` with a `filter` of `deadline is not None` and one token
-  waiting without a deadline. The index now disables itself, as it does when a push fails, and
-  the arc falls back to its per-firing sort, which the filter keeps clear of that token. Over
-  150 random streams of that shape, 32 raised before this change and none do now.
+  waiting without a deadline. A keyed read now compares no keys at all, and an arc's index
+  holds only the tokens its `filter` accepts, so the token without a deadline is never keyed
+  and never meets the others: the index keeps serving. Over 150 random streams of that shape,
+  32 raised in 0.8.0 and none do now. Without such a filter the arc stops while the pair
+  waits (see **Changed**); a comparable stand-in such as `math.inf` for `None` avoids that.
 
 ## [0.8.0] — 2026-11-13
 

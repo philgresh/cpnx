@@ -282,7 +282,17 @@ class InputArc:
              ties broken by insertion order so the selection is deterministic. For
              descending order, negate the key. The key must return values totally ordered
              *with each other*; if it raises, or the ordering is undefined, the arc yields
-             no tokens and the transition is not enabled. `None` (default) means FIFO.
+             no tokens and the transition is not enabled. Only tokens the `filter` accepts
+             are ever keyed, so the key need only handle those, but it must order all of
+             them, wherever they sort: two incomparable keys among them (such as `(9, None)`
+             and `(9, 2.0)`) stop the arc for as long as both wait, even with lower keys
+             ahead of them. Use a comparable stand-in, such as `math.inf` for a missing value,
+             stored in the token, or a `filter` that rejects the odd one out. A NaN key
+             (`float("nan")`, which `json.loads` accepts as `NaN`) compares false with
+             everything, so it serves out of order and makes each removal of a NaN-keyed
+             token scan the whole index, under the place lock; store a comparable stand-in
+             instead. The key is computed once, at deposit: rebinding a variable it reads
+             does not re-sort tokens already waiting. `None` (default) means FIFO.
              **Make it closed-world (certified) or a deep place drains in O(N²)** — see the
              performance warning below.
         filter: Per-token eligibility predicate — a pure `Callable[[Token], bool]`. A token
@@ -291,7 +301,21 @@ class InputArc:
                 eligible. If annotated, the return type is checked to be `bool` at
                 construction (a non-`bool` annotation raises `TypeError`); unannotated
                 callables (including every lambda) are accepted unchecked. A filter that
-                raises makes the arc unsatisfiable rather than firing on a partial pool.
+                raises makes the arc unsatisfiable rather than firing on a partial pool:
+                on a keyed arc it stops the arc as soon as the token it raises on is
+                deposited, even with good tokens ahead of it, and reports once through
+                `on_error` until that token leaves. Unlike `key`, the filter's answer is
+                not fixed at deposit. A keyed arc's index filters a token once, at
+                deposit, only when the answer cannot change: the token is a plain `Token`
+                whose payload holds only immutable values (numbers, strings, `bytes`,
+                `None`, `datetime`/`date`/`time`/`timedelta`, `Decimal`, `Fraction`,
+                `UUID`, enum members, and tuples, frozensets and frozen dicts of these, by
+                exact type), and every variable and default argument the filter reads is
+                immutable too. Every other token, such as one whose payload holds a job
+                with a `cancelled` flag, is keyed whatever the filter says and filtered at
+                every read, at what an unindexed filter costs. So is every token from the
+                first rebinding of a variable the filter reads. Checking a payload walks
+                it once per deposit, like building it did.
                 **Same performance warning as `key`** — an uncertified filter is quadratic
                 on a deep place, and (unlike `key`) a certified `key` cannot rescue it.
         join_key: Per-token join key — a pure `Callable[[Token], object]` returning a hashable

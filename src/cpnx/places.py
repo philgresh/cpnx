@@ -21,23 +21,219 @@ import operator
 import threading
 import time
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from typing import Any, ClassVar, cast
 
+from cpnx.certification import Binding, bindings_unchanged, is_deeply_frozen, read_bindings
 from cpnx.tokens import AVAILABLE_NOW, Token
 
 _seq_key = operator.itemgetter(0)
 """Sort key for `(seq, token)` pairs: the seq alone, so tokens are never compared."""
 
 #: Rebuild a disabled key-index at most once per this many deposits, so a key that raises
-#: intermittently (a "flapping" key) cannot trigger a full O(ready) heap rebuild on every
+#: intermittently (a "flapping" key) cannot trigger a full O(ready) rebuild on every
 #: recovery. The re-arm path reads this live, so tests may monkeypatch it.
 _KEY_INDEX_REARM_MIN_DEPOSITS = 64
 
-#: Lazily deleted heaps (`_KeyIndex`, and the `_TokenStore` timed heaps) are checked on each
-#: deposit of their kind and compacted if they hold more than ``2 * live + _STALE_ENTRY_SLACK``
-#: entries. The bound holds right after each such deposit; removals in between can leave a heap
-#: above it until the next one. The slack keeps a small place from compacting on every deposit.
+_KeyEntry = tuple[object, int]
+"""A key-index entry: ``(key, seq)``."""
+
+_entry_seq = operator.itemgetter(1)
+"""The ``seq`` of a `_KeyEntry`, for bisecting a run of tied entries by ``seq`` alone."""
+
+#: Target size of one `_SortedEntries` sublist. A sublist splits in two once it passes twice
+#: this, so an insert or removal shifts at most ``2 * _SORTED_LOAD`` entries.
+_SORTED_LOAD = 1_000
+
+
+class _SortedEntries:
+    """A sorted sequence of `_KeyEntry`, as a list of sorted sublists (a two-level B+ tree).
+
+    The idea behind ``sortedcontainers.SortedList``, reimplemented so cpnx stays stdlib-only.
+    `_maxes[i]` is the last entry of `_lists[i]`, so finding an entry is one bisection over
+    `_maxes` and one over its sublist, and an insert or removal shifts one sublist of at most
+    ``2 * _SORTED_LOAD`` entries rather than the whole sequence. Up to that size there is a
+    single sublist, which is a plain `bisect.insort` list (#93).
+
+    An insert compares entries only before it changes anything, so one whose key cannot be
+    compared raises and leaves the sequence as it was. Every comparison is ``<``, as in
+    `heapq`, `bisect` and `sorted`, and an insert goes after every entry it does not sort
+    below. So entries that compare equal stay in insertion order, across sublists too, even
+    when their tie never reaches ``seq``: a key type with ``__lt__`` but no ``__eq__``
+    compares its tuples by key alone.
+
+    Keys need a total order. A key that orders inconsistently (NaN, or a type whose ``<`` is
+    not a total order) never raises here, and removing it can fall back to a scan of the whole
+    sequence under the place lock. A bulk removal (`remove_many`) pays for at most one such
+    scan, as a single filtering pass. Bisection cannot see past such a key, so `add` keeps the
+    very last entry out of its searches and compares with it only to decide whether to go
+    past it. A NaN that is still the last entry, the usual case once it is deposited, so
+    misorders nothing. Once an entry lands after it, or in any other position, a NaN can
+    steer later inserts to the wrong side of it, and those tokens can be served out of key
+    order even after it leaves, as the min-heap before #93 could serve them.
+    """
+
+    __slots__ = ("_lists", "_maxes", "_len")
+
+    def __init__(self, entries: "list[_KeyEntry] | None" = None) -> None:
+        """Build from *entries*, which must already be sorted."""
+        self._load(entries or [])
+
+    def _load(self, entries: "list[_KeyEntry]") -> None:
+        """Replace the contents with *entries*, which must already be sorted."""
+        self._lists = [entries[i : i + _SORTED_LOAD] for i in range(0, len(entries), _SORTED_LOAD)]
+        self._maxes = [sub[-1] for sub in self._lists]
+        self._len = len(entries)
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __iter__(self) -> Iterator[_KeyEntry]:
+        return itertools.chain.from_iterable(self._lists)
+
+    def add(self, entry: _KeyEntry) -> None:
+        """Insert *entry* in order. Raises, unchanged, if it cannot be compared with an entry."""
+        maxes = self._maxes
+        if not maxes:
+            self._lists.append([entry])
+            maxes.append(entry)
+        else:
+            last = len(maxes) - 1
+            at = bisect.bisect_right(maxes, entry, 0, last)  # never consults the last maximum
+            sub = self._lists[at]
+            sub.insert(self._position(sub, entry), entry)
+            maxes[at] = sub[-1]
+            if len(sub) > 2 * _SORTED_LOAD:
+                self._split(at)
+        self._len += 1
+
+    @staticmethod
+    def _position(sub: "list[_KeyEntry]", entry: _KeyEntry) -> int:
+        """Where *entry* goes in *sub*: after every entry it does not sort below, so after its ties.
+
+        The bisection leaves out *sub*'s last entry, which is compared only to decide whether to
+        go past it. A NaN maximum then cannot steer the search past every real key.
+        """
+        last = len(sub) - 1
+        i = bisect.bisect_right(sub, entry, 0, last)
+        if i == last and not entry < sub[last]:
+            i += 1
+        return i
+
+    def _split(self, at: int) -> None:
+        """Split the sublist at *at* into two halves."""
+        sub = self._lists[at]
+        half = len(sub) // 2
+        self._lists[at : at + 1] = [sub[:half], sub[half:]]
+        self._maxes[at : at + 1] = [sub[half - 1], sub[-1]]
+
+    def remove(self, entry: _KeyEntry) -> None:
+        """Remove *entry*, which must be present. Raises `ValueError` if it is not found."""
+        found = self._bisect_locate(entry)
+        self._delete_at(*(found if found is not None else self._scan(entry)))
+
+    def remove_many(self, entries: "list[_KeyEntry]") -> None:
+        """Remove each of *entries*, which must all be present. Raises `ValueError` if one is not.
+
+        Each is found by bisection, as in `remove`. The first one bisection cannot find would
+        need a full `_scan`, and so might every one after it (NaN keys mislead bisection), so
+        that one and the rest are dropped together in a single filtering pass instead. That
+        keeps a bulk removal O(n) rather than O(n) per entry.
+        """
+        for n, entry in enumerate(entries):
+            found = self._bisect_locate(entry)
+            if found is None:
+                self._filter_out(entries[n:])
+                return
+            self._delete_at(*found)
+
+    def _filter_out(self, entries: "list[_KeyEntry]") -> None:
+        """Drop *entries*, matched by identity, in one pass over the sequence; order is kept."""
+        gone = {id(entry) for entry in entries}
+        kept = [held for held in self if id(held) not in gone]
+        if len(kept) != self._len - len(gone):
+            raise ValueError("entry not in the key index")
+        self._load(kept)
+
+    def _delete_at(self, at: int, i: int) -> None:
+        """Delete the entry at ``(sublist, index)``, keeping `_maxes` in step."""
+        sub = self._lists[at]
+        del sub[i]
+        self._len -= 1
+        if not sub:
+            del self._lists[at]
+            del self._maxes[at]
+        elif i == len(sub):
+            self._maxes[at] = sub[-1]
+
+    def _bisect(self, entry: _KeyEntry) -> tuple[int, int]:
+        """Return where bisection places *entry*: ``(sublist, index)``. May raise on a bad key.
+
+        That is the first entry *entry* does not sort above, which is *entry* itself unless
+        entries before it compare equal to it.
+        """
+        at = bisect.bisect_left(self._maxes, entry) if len(self._maxes) > 1 else 0
+        return at, bisect.bisect_left(self._lists[at], entry)
+
+    def _bisect_right(self, entry: _KeyEntry) -> tuple[int, int]:
+        """Return ``(sublist, index)`` just past the last entry *entry* does not sort below."""
+        at = bisect.bisect_right(self._maxes, entry) if len(self._maxes) > 1 else 0
+        if at == len(self._lists):
+            at -= 1
+            return at, len(self._lists[at])
+        return at, bisect.bisect_right(self._lists[at], entry)
+
+    def _find_in_ties(self, entry: _KeyEntry, start: tuple[int, int]) -> tuple[int, int] | None:
+        """Find *entry* by ``seq`` in the run of entries that compare equal to it, from *start*.
+
+        A key type with no ``__eq__`` compares tuples by key alone, so its ties never reach
+        ``seq`` and bisection stops at the start of the run. Ties are stored in insertion order,
+        which is ``seq`` order, so after one more bisection for the end of the run, a bisection
+        on ``seq`` alone finds *entry* without calling the key's ``__lt__`` again.
+        """
+        seq = entry[1]
+        at, i = start
+        end_at, end_i = self._bisect_right(entry)
+        while at <= end_at:
+            sub = self._lists[at]
+            end = end_i if at == end_at else len(sub)
+            if i < end and sub[end - 1][1] >= seq:
+                j = bisect.bisect_left(sub, seq, i, end, key=_entry_seq)
+                return (at, j) if j < end and sub[j] is entry else None
+            at, i = at + 1, 0
+        return None
+
+    def _bisect_locate(self, entry: _KeyEntry) -> tuple[int, int] | None:
+        """Return ``(sublist, index)`` of *entry* found by bisection, or ``None`` if it is not.
+
+        Bisection lands on *entry* when its key orders consistently (every certified plain
+        key), or at the start of a run of entries that compare equal to it, which
+        `_find_in_ties` searches by ``seq``. A key that orders inconsistently, such as NaN, can
+        mislead bisection or make it compare incomparable entries and raise; then this returns
+        ``None`` and the caller falls back to `_scan`.
+        """
+        try:
+            at, i = self._bisect(entry)
+            if self._lists[at][i] is entry:
+                return at, i
+            return self._find_in_ties(entry, (at, i))
+        except Exception:  # a misleading key: let the caller scan
+            return None
+
+    def _scan(self, entry: _KeyEntry) -> tuple[int, int]:
+        """Return ``(sublist, index)`` of *entry* by checking every entry by identity: O(n)."""
+        for at, sub in enumerate(self._lists):
+            for i, held in enumerate(sub):
+                if held is entry:
+                    return at, i
+        raise ValueError("entry not in the key index")
+
+
+#: The lazily deleted `_TokenStore` timed heaps are checked on each timed deposit and
+#: compacted if together they hold more than ``2 * live + _STALE_ENTRY_SLACK`` entries. The
+#: bound holds right after each such deposit; removals in between can leave the heaps above it
+#: until the next one. The slack keeps a small place from compacting on every deposit.
+#: (`_KeyIndex` deletes eagerly, so it needs no such bound.)
 _STALE_ENTRY_SLACK = 64
 
 
@@ -46,109 +242,295 @@ def _is_bloated(entries: int, live: int) -> bool:
     return entries > 2 * live + _STALE_ENTRY_SLACK
 
 
+class _AcceptError(Exception):
+    """Raised from `_KeyIndex._entry_for` when `accept` raised, to tell that apart from a raising key."""
+
+
+class _EverySeq:
+    """A container holding every seq, for a key index whose read predicate runs on every token."""
+
+    __slots__ = ()
+
+    def __contains__(self, seq: object) -> bool:
+        return True
+
+    def __bool__(self) -> bool:
+        return True
+
+
+_EVERY_SEQ = _EverySeq()
+
+
 class _KeyIndex:
-    """A persistent ``(key, seq)`` min-heap over one [`_TokenStore`][]'s ready tokens.
+    """A persistent ``(key, seq)`` sorted sequence over one [`_TokenStore`][]'s ready tokens.
 
-    The same shape as the store's cooling heap, keyed by ``key_fn(token)`` instead of
-    ``available_at``: entries are pushed once at deposit (so each key is computed exactly
-    once, not re-derived per firing) and deleted **lazily** — an entry is stale once its
-    ``seq`` is gone from the store's ready set, and is discarded permanently the first time
-    it surfaces. ``seq`` is monotonic and never reused, so a stale entry can never be
-    mistaken for a live one.
+    **The filter rule.** `accept` is the registering arc's `filter`, or ``None``. A filter's
+    answer can change after deposit, and the index must serve what a filter run at every read
+    would. So each token is filtered in one of two places:
 
-    **Bounded size.** A peek drops only the stale entries above the live ones it reads, and a
-    keyed place is often drained some other way too (FIFO `Place.retrieve`,
-    `retrieve_specific`, another arc), which leaves its entries behind. Two things bound them:
+    - **At deposit**, when its answer cannot change: the token is a plain `Token` whose payload
+      is deeply frozen (`certification.is_deeply_frozen`, by exact type), and everything
+      `accept` reads can change only by being rebound (`certification.read_bindings`). A token
+      `accept` rejects there is never keyed or stored, so its key cannot fail or meet another,
+      and reads never walk past it.
+    - **At every read**, otherwise: the token is indexed whatever `accept` says, its seq goes
+      in `_live`, and reads apply `accept` to it. Such a token is keyed even when `accept`
+      rejects it, so its key can fail or meet another and disable the index. That covers a
+      payload holding a mutable object (a job whose `cancelled` flag flips) and, once
+      `_all_live` is set, every token: when `accept` reads something that can change in place
+      (`read_bindings` returns ``None``), and from the first rebinding of something it reads.
 
-    - after each untimed deposit the store calls `compact`, which rebuilds the heap from its
-      live entries if it holds more than ``2 * len(ready) + _STALE_ENTRY_SLACK`` of them. The
-      bound holds right after every untimed deposit, at amortized O(1) cost per deposit.
-      Removals between deposits can leave the heap above it, never above its size at the
-      last deposit;
-    - the store empties the heap (`clear`) whenever its ready set becomes empty, so a drained
-      place holds no entries and no key objects, however deep it once was.
+    `_watch` holds what `accept` read at registration. A deposit that finds one rebound marks
+    the index `_stale`, and the next read sets `_all_live` and rebuilds once, reusing the keys
+    it holds. Filtering at read from then on, rather than rebuilding on every rebinding, keeps
+    a variable rebound once per step (a clock, a loop variable) from costing a rebuild per
+    step. Below, "the ready tokens" means the ready tokens the index holds.
 
-    A rebuild keeps every live ``(key, seq)`` entry, so the read order does not change.
+    Each ready token's key is computed exactly once, at deposit (not re-derived per firing),
+    and its entry is deleted **eagerly** when it leaves the ready set, so the index always
+    holds exactly the ready tokens. `_entry_of` maps each seq to its entry. Reads walk the
+    entries in order without changing them (`peek_ordered`). The entries live in a
+    `_SortedEntries` (#93).
+
+    **Removal hooks.** Every `_TokenStore` path that removes a ready token must delete its
+    entries through one of three hooks, as it does for `_JoinIndex` through `_unjoin`:
+
+    - `_TokenStore._unkey` for one token (`drop`);
+    - `_TokenStore._unkey_many` for several at once, in one bulk removal (`take_available`,
+      `remove_identity`);
+    - `_TokenStore._clear_key_indexes` when every ready token goes (`take_available` taking
+      them all, `drop_all`).
+
+    A path that removes tokens and can raise partway must still delete the entries of the
+    tokens that already left (see `_TokenStore._take_ready`).
+
+    **Interrupts.** A `BaseException` that is not an `Exception`, such as `KeyboardInterrupt`,
+    can stop a keying, an insert, a removal or a build partway. The index then disables itself
+    before the interrupt propagates, so it never serves entries that disagree with the ready
+    set; reads fall back until it is re-armed.
 
     Ordering is ``(key, seq)``: ascending key, insertion order within a tie — exactly what
     PR 1's stable ascending sort produced, which is what lets the index be a pure
     optimisation rather than a semantic change.
 
-    **Self-disabling.** Any failure to key or order a token (`key_fn` raises; two keys are
-    mutually incomparable, which surfaces from the heap comparison) disables the index
+    **Self-disabling.** Any failure to key or order a token (`accept` or `key_fn` raises; two
+    keys are mutually incomparable, which surfaces from the sorted insert) disables the index
     until it is re-armed (`rearm`). The engine then falls back to the per-firing
     filter+sort, which reproduces the documented behaviour for those cases — including
     making the arc unsatisfiable — until the engine re-arms the index once selection
     succeeds again for the arc (see issue #34). A broken key must not turn a `deposit()`
     into an exception, and must not be able to corrupt the ordering of a partially-built
-    heap, so the heap is dropped outright.
+    index, so the entries are dropped outright.
 
-    When `key_fn` raised, `_bad_seq` remembers that token, and `rearm` tries no rebuild
-    while it is still ready, since the rebuild would only re-key the whole ready set and
-    fail on it again (the same gate as `_JoinIndex`). An incomparable key records nothing:
-    which of the two tokens is at fault depends on heap order, so that case keeps only the
-    rate limit.
+    When `accept` or `key_fn` raised, `_bad_seq` remembers that token, and `rearm` tries no
+    rebuild while it is still ready, since the rebuild would only re-key the whole ready set
+    and fail on it again (the same gate as `_JoinIndex`). The exception is an `accept` fault
+    (`_bad_in_accept`) after something `accept` reads has been rebound, such as a limit of
+    ``None`` corrected to a number: the rebuild then filters every token at read, so it
+    does not run `accept` on that token, and a read that still fails disables the index again.
+    `accept` raising during a read does the same as at deposit: the index disables itself,
+    records the token, and the read returns ``None`` so the fallback reports the fault.
+
+    An incomparable key records nothing: which of the two tokens is at fault depends on
+    insertion order, so that case keeps only the rate limit.
     """
 
-    __slots__ = ("key_fn", "_heap", "disabled", "_last_build", "_bad_seq")
+    __slots__ = (
+        "key_fn",
+        "accept",
+        "_entries",
+        "_entry_of",
+        "disabled",
+        "_last_build",
+        "_bad_seq",
+        "_watch",
+        "_stale",
+        "_live",
+        "_all_live",
+        "_bad_in_accept",
+        "_walking",
+    )
 
-    def __init__(self, key_fn: Callable[[Token], object]) -> None:
+    def __init__(self, key_fn: Callable[[Token], object], accept: Callable[[Token], bool] | None = None) -> None:
         self.key_fn = key_fn
-        self._heap: list[tuple[object, int]] = []
+        self.accept = accept
+        self._entries = _SortedEntries()
+        self._entry_of: dict[int, _KeyEntry] = {}
         self.disabled = False
         self._last_build: int = 0
         self._bad_seq: int | None = None
+        self._watch: tuple[Binding, ...] | None = None
+        self._stale = False
+        self._live: set[int] = set()
+        self._all_live = False
+        self._bad_in_accept = False
+        self._walking: int | None = None
+        if accept is not None:
+            self._watch = read_bindings(accept)
+            self._all_live = self._watch is None
+
+    def _accept_rebound(self) -> bool:
+        """Whether something `accept` reads has been rebound since registration."""
+        return self._stale or (self._watch is not None and not bindings_unchanged(self._watch))
+
+    def _filter_at_read_from_now(self) -> None:
+        """Filter every token at read from now on, since a rebinding changed `accept`'s answer."""
+        self._all_live = True
+        self._watch = None
+        self._stale = False
+
+    def _fail(self, seq: int, exc: BaseException) -> None:
+        """Disable the index for a failure to key or filter the token at *seq*."""
+        self.disable()
+        self._bad_seq = seq
+        self._bad_in_accept = isinstance(exc, _AcceptError)
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
     def clear(self) -> None:
-        """Discard every entry, for a store whose ready set has just become empty.
-
-        Every entry is stale then. The store may still hold timed tokens, which the index
-        never covers.
-        """
-        self._heap.clear()
+        """Discard every entry, for a store that has just dropped all of its tokens."""
+        self._entries = _SortedEntries()
+        self._entry_of = {}
+        self._live = set()
         self._bad_seq = None
 
+    def _entry_for(
+        self, seq: int, token: Token, known: "dict[int, _KeyEntry] | None" = None
+    ) -> "tuple[_KeyEntry | None, bool]":
+        """*token*'s entry and whether `accept` must run on it at read (see the class docstring).
+
+        The entry is ``None`` if the token is filtered at deposit and `accept` rejects it, which
+        keeps it out of the index unkeyed. *known* holds entries already computed, whose keys
+        are reused. Raises `_AcceptError` if `accept` raises, and whatever `key_fn` raises.
+        """
+        live = False
+        if self.accept is not None:
+            live = self._all_live or type(token) is not Token or not is_deeply_frozen(token.payload)
+            if not live:
+                try:
+                    accepted = self.accept(token)
+                except Exception as exc:
+                    raise _AcceptError from exc
+                if not accepted:
+                    return None, False
+        old = known.get(seq) if known else None
+        return (old[0] if old is not None else self.key_fn(token), seq), live
+
     def add(self, seq: int, token: Token) -> bool:
-        """Index *token* under *seq*. Returns ``False`` (and disables) if it cannot be keyed."""
+        """Index *token* under *seq*, unless `accept` rejects it.
+
+        Returns ``False`` (and disables) if `accept` or `key_fn` raises, or the key cannot be
+        ordered against the others.
+        """
         if self.disabled:
             return False
+        if self._watch is not None:
+            self._stale = self._accept_rebound()  # the next read switches; see the class docstring
         try:
-            key = self.key_fn(token)
+            entry, live = self._entry_for(seq, token)
+        except Exception as exc:
+            self._fail(seq, exc)
+            return False
+        except BaseException:
+            self.disable()  # the token is ready but not indexed (see the class docstring)
+            raise
+        if entry is None:
+            return True
+        try:
+            self._entries.add(entry)
+            self._entry_of[seq] = entry
+            if live:
+                self._live.add(seq)
         except Exception:
             self.disable()
-            self._bad_seq = seq
             return False
-        try:
-            heapq.heappush(self._heap, (key, seq))
-        except Exception:
+        except BaseException:
             self.disable()
-            return False
+            raise
         return True
 
-    def compact(self, ready: "OrderedDict[int, Token]") -> None:
-        """Rebuild the heap from its live entries if stale ones have piled up (see class docstring).
-
-        A no-op on a disabled index, which holds no heap. Re-heapifying compares entries that
-        were never compared before, so incomparable keys can surface here even though every
-        push succeeded; that disables the index, as it would on a push, and the deposit does
-        not raise. The engine notices a disabled index the next time a keyed read declines
-        (`PetriNet._read_key_index`) and re-arms it once selection succeeds, as for any
-        other keying failure.
-        """
-        if self.disabled or not _is_bloated(len(self._heap), len(ready)):
-            return
-        live = [entry for entry in self._heap if entry[1] in ready]
+    def discard_many(self, seqs: Iterable[int]) -> None:
+        """Remove the entries for *seqs* that have one, as `discard` does, in one bulk removal."""
         try:
-            heapq.heapify(live)
+            entries = [entry for seq in seqs if (entry := self._entry_of.pop(seq, None)) is not None]
+            if self._live:
+                self._live.difference_update(entry[1] for entry in entries)
+            self._entries.remove_many(entries)
         except Exception:
             self.disable()
-            return
-        self._heap = live
+        except BaseException:
+            self.disable()
+            raise
+
+    def discard(self, seq: int) -> None:
+        """Remove the entry for *seq*, if it has one; disable the index if that fails."""
+        try:
+            entry = self._entry_of.pop(seq, None)
+            if entry is not None:
+                self._live.discard(seq)
+                self._entries.remove(entry)
+        except Exception:
+            self.disable()
+        except BaseException:
+            self.disable()
+            raise
+
+    def _drop_dead(self, entries: "list[_KeyEntry]") -> None:
+        """Delete *entries*, whose tokens have left, whether or not `_entry_of` still records them."""
+        try:
+            for entry in entries:
+                if self._entry_of.get(entry[1]) is entry:
+                    del self._entry_of[entry[1]]
+                self._live.discard(entry[1])
+            self._entries.remove_many(entries)
+        except Exception:
+            self.disable()
+        except BaseException:
+            self.disable()
+            raise
+
+    def build(self, ready: "OrderedDict[int, Token]") -> bool:
+        """Replace the entries with one per token in *ready*; return whether the index serves.
+
+        Keys every token in *ready* that `accept` takes, in *ready* order, stopping at the first
+        whose `accept` or key raises (recorded in `_bad_seq`), then sorts once, so a rebuild
+        costs one sort rather than an insert per token. A sort that meets incomparable keys
+        disables the index too. A token that already has an entry keeps its key, since a key is
+        computed once, at deposit; only `accept` runs again. The index stays disabled until its
+        structures are assigned, so an interrupt partway leaves it disabled and empty, never
+        enabled and partly built.
+        """
+        known = self._entry_of
+        self.disable()
+        entry_of: dict[int, _KeyEntry] = {}
+        live: set[int] = set()
+        for seq, token in ready.items():
+            try:
+                entry, is_live = self._entry_for(seq, token, known)
+            except Exception as exc:
+                self._fail(seq, exc)
+                return False
+            if entry is not None:
+                entry_of[seq] = entry
+                if is_live:
+                    live.add(seq)
+        try:
+            entries = sorted(entry_of.values())
+        except Exception:
+            return False
+        self._entries = _SortedEntries(entries)
+        self._entry_of = entry_of
+        self._live = live
+        self.disabled = False
+        return True
 
     def disable(self) -> None:
-        """Stop serving this index and release its heap. Can be undone by `rearm`."""
+        """Stop serving this index and release its entries. Can be undone by `rearm`."""
         self.disabled = True
-        self._heap = []
+        self._entries = _SortedEntries()
+        self._entry_of = {}
+        self._live = set()
 
     def rearm(self, ready: "OrderedDict[int, Token]", deposit_clock: int) -> bool:
         """Re-enable a disabled index and repopulate it from *ready*; return whether it is
@@ -157,25 +539,37 @@ class _KeyIndex:
         A no-op returning ``True`` when the index is already enabled. Rebuilding walks the
         whole ready set (re-keying every token), so it is rate-limited to at most once per
         ``_KEY_INDEX_REARM_MIN_DEPOSITS`` deposits (``deposit_clock`` is the store's monotonic
-        deposit counter): a key that raises intermittently cannot rebuild the heap on every
+        deposit counter): a key that raises intermittently cannot rebuild the index on every
         recovery. When the limit has not yet elapsed this returns ``False`` and a later
         success retries. While the token whose key raised is still in *ready* this returns
-        ``False`` at once, without re-keying anything. A back-fill that hits a token it still
-        cannot key re-disables the index and returns ``False``.
+        ``False`` at once, without re-keying anything, unless `accept` raised on it and has been
+        rebound since (see the class docstring). A rebuild that hits a token it still cannot key
+        re-disables the index and returns ``False``.
         """
         if not self.disabled:
             return True
         if self._bad_seq is not None and self._bad_seq in ready:
-            return False
+            if not (self._bad_in_accept and self._accept_rebound()):
+                return False
+            self._filter_at_read_from_now()
         if deposit_clock - self._last_build < _KEY_INDEX_REARM_MIN_DEPOSITS:
             return False
         self._last_build = deposit_clock
-        self.disabled = False
-        self._heap = []
-        for seq, token in ready.items():
-            if not self.add(seq, token):
-                return False  # still un-keyable — add() re-disabled the index
-        return True
+        return self.build(ready)
+
+    def _ready_for(self, predicate: Callable[[Token], bool] | None, ready: "OrderedDict[int, Token]") -> bool:
+        """Whether the index can answer a read with *predicate*, rebuilding it first if `accept` was rebound.
+
+        With an `accept`, only a read for `accept` itself can be answered (see `peek_ordered`).
+        """
+        if self.accept is None:
+            return True
+        if predicate is not self.accept and predicate != self.accept:  # a bound method is rebuilt per access
+            return False
+        if self._watch is None or not self._accept_rebound():
+            return True
+        self._filter_at_read_from_now()
+        return self.build(ready)
 
     def peek_ordered(
         self,
@@ -183,61 +577,73 @@ class _KeyIndex:
         k: int,
         predicate: Callable[[Token], bool] | None = None,
     ) -> list[Token] | None:
-        """Return up to *k* live ready tokens in ascending key order, non-destructively.
+        """Return up to *k* ready tokens in ascending key order, non-destructively.
 
-        ``None`` means "index unusable — fall back". *predicate* is applied at pop, so a
-        token it rejects is skipped but **stays indexed** (it may satisfy a different arc,
-        or the same arc later); scanning therefore continues past it rather than stopping,
-        and a highly selective predicate degrades to a full ordered walk rather than
-        silently returning short.
+        ``None`` means "index unusable — fall back". With an `accept`, *predicate* must be
+        `accept` itself, since the index lacks the tokens `accept` rejected and so cannot
+        answer for another predicate (or none); otherwise this returns ``None``. Bound methods
+        match by ``==``, since each attribute access builds a new one. After a rebinding the
+        read first switches the index to filtering at read, and `accept` runs on the `_live`
+        tokens only (see the class docstring). Without an `accept`, *predicate*, if given, is
+        applied to every token the walk meets.
 
-        Entries popped during the scan are pushed back in a ``finally``, so an exception
-        out of *predicate* leaves the heap intact for the fallback path to re-derive.
+        A token the predicate rejects is skipped but **stays indexed** (it may satisfy a
+        different arc, or the same arc later), and the walk continues past it, so a highly
+        selective predicate degrades to a full ordered walk rather than silently returning
+        short. The walk changes nothing. An exception out of `accept` disables the index (see
+        the class docstring) and returns ``None``; one out of another *predicate*, on an index
+        without an `accept`, propagates and leaves the index intact.
 
-        Popping and pushing back compare entries that no push compared: a push compares a
-        new entry only with its ancestors, so two incomparable keys can both be indexed as
-        siblings. When a comparison raises here, the index disables itself and this returns
-        ``None``, as a push does, so the caller falls back instead of raising. Exceptions
-        from *predicate* still propagate.
+        Every removal path deletes a token's entry (see the class docstring), so an entry whose
+        seq is not in *ready* should never exist. As a safeguard, the walk skips any such entry
+        and deletes it afterwards (`_drop_dead`), rather than raising `KeyError` on every later
+        read.
         """
-        if self.disabled:
+        if self.disabled or not self._ready_for(predicate, ready):
             return None
         if k <= 0:
             return []
-        popped: list[tuple[object, int]] = []
-        found: list[Token] = []
+        # The seqs *predicate* must run on: `_live` with an `accept`, which all the others passed.
+        checked: Container[int] = _EVERY_SEQ if self.accept is None else self._live
         try:
-            while self._heap and len(found) < k:
-                entry = self._pop()
-                if entry is None:
-                    return None  # two keys failed to compare; the index disabled itself
-                token = ready.get(entry[1])
-                if token is None:
-                    continue  # stale: the token left the ready set — drop the entry for good
-                popped.append(entry)
-                if predicate is None or predicate(token):
-                    found.append(token)
-        finally:
-            self._push_back(popped)
-        return None if self.disabled else found
-
-    def _pop(self) -> tuple[object, int] | None:
-        """Pop the least entry, or disable the index and return ``None`` if two keys fail to compare."""
-        try:
-            return heapq.heappop(self._heap)
-        except Exception:
-            self.disable()
+            found, dead = self._walk(ready, k, predicate if checked else None, checked)
+        except Exception as exc:
+            if self.accept is None:
+                raise
+            self._fail(cast(int, self._walking), _AcceptError())
+            del exc
             return None
+        if dead:
+            self._drop_dead(dead)
+        return found
 
-    def _push_back(self, entries: list[tuple[object, int]]) -> None:
-        """Restore entries `peek_ordered` popped; disable the index if two keys fail to compare."""
-        if self.disabled:
-            return
-        try:
-            for entry in entries:
-                heapq.heappush(self._heap, entry)
-        except Exception:
-            self.disable()
+    def _passes(self, seq: int, token: Token, predicate: Callable[[Token], bool]) -> bool:
+        """Run *predicate* on the token at *seq*, recording the seq in case it raises."""
+        self._walking = seq
+        return predicate(token)
+
+    def _walk(
+        self,
+        ready: "OrderedDict[int, Token]",
+        k: int,
+        predicate: Callable[[Token], bool] | None,
+        checked: Container[int],
+    ) -> "tuple[list[Token], list[_KeyEntry]]":
+        """Walk the entries for up to *k* ready tokens; return them and the dead entries met.
+
+        *predicate* runs only on the seqs in *checked*; every other token is taken.
+        """
+        found: list[Token] = []
+        dead: list[_KeyEntry] = []
+        for entry in self._entries:
+            token = ready.get(entry[1])
+            if token is None:
+                dead.append(entry)
+            elif predicate is None or entry[1] not in checked or self._passes(entry[1], token, predicate):
+                found.append(token)
+                if len(found) >= k:
+                    break
+        return found, dead
 
 
 _JoinEntry = tuple[int, float, int]
@@ -382,8 +788,8 @@ class _JoinIndex:
     ``available_at`` is at or before *t_limit*, so the available entries of a group are always
     a prefix of it, found by one bisection.
 
-    Unlike `_KeyIndex` this covers timed tokens too, and deletes eagerly: `_key_of` remembers
-    each token's key by seq, so a removal finds its group directly. The cost is O(group size)
+    Unlike `_KeyIndex` this covers timed tokens too. Like it, it deletes eagerly: `_key_of`
+    remembers each token's key by seq, so a removal finds its group directly. The cost is O(group size)
     per insert or removal, which is what an equi-join over many distinct keys wants.
 
     **Self-disabling.** A key that raises or is unhashable disables the index, dropping its
@@ -668,8 +1074,8 @@ class _TokenStore:
     (the authoritative membership for every timed token, matured or not). A place that
     always holds some timed token never hits that reset, so each timed deposit also checks
     both heaps (`_compact_timed`) and compacts them if together they hold more than
-    ``2 * len(_cooling_by_seq) + _STALE_ENTRY_SLACK`` entries. Likewise each key index is
-    checked on untimed deposits and emptied once `_ready` is (see `_KeyIndex`). `_seq_of` maps
+    ``2 * len(_cooling_by_seq) + _STALE_ENTRY_SLACK`` entries. Key indexes need no such check:
+    every removal of a ready token deletes its entries (see `_KeyIndex`). `_seq_of` maps
     ``id(token)`` to its seq for O(1) removal by object identity.
 
     **Ordering contract:** every read yields available tokens in ``(available_at, seq)``
@@ -693,22 +1099,25 @@ class _TokenStore:
         self._key_indexes: dict[int, _KeyIndex] = {}
         self._join_indexes: dict[int, _JoinIndex] = {}
 
-    def register_key_index(self, index_id: int, key_fn: Callable[[Token], object]) -> None:
-        """Maintain a persistent ``(key, seq)`` min-heap over the ready set for *key_fn*.
+    def register_key_index(
+        self, index_id: int, key_fn: Callable[[Token], object], accept: Callable[[Token], bool] | None = None
+    ) -> None:
+        """Maintain a persistent `_KeyIndex`, in ``(key, seq)`` order, over the ready tokens *accept* takes.
 
-        Idempotent per *index_id*: re-registering the same id with the same function is a
-        no-op, and with a *different* function rebuilds from scratch (an arc's ``key`` may
-        be reassigned after construction). Registration back-fills from the tokens already
-        present, so an index can be added to a non-empty place.
+        See `_KeyIndex` for when *accept* runs at deposit and when at read. Idempotent per
+        *index_id*: re-registering the same id with the same (``==``) functions is a
+        no-op, and with a *different* key or *accept* rebuilds from scratch (an arc's ``key``
+        and ``filter`` may be reassigned after construction). Registration back-fills from the tokens already
+        present, so an index can be added to a non-empty place. Every path that removes a
+        ready token deletes its entry at once, through one of the removal hooks listed on
+        `_KeyIndex`, so the index never holds a token the place has lost.
         """
         existing = self._key_indexes.get(index_id)
-        if existing is not None and existing.key_fn is key_fn:
-            return
-        index = _KeyIndex(key_fn)
+        if existing is not None and existing.key_fn == key_fn and existing.accept == accept:
+            return  # `==`, not `is`: a bound method is a new object on every attribute access
+        index = _KeyIndex(key_fn, accept)
         self._key_indexes[index_id] = index
-        for seq, token in self._ready.items():
-            if not index.add(seq, token):
-                break  # keying failed — the index disabled itself; leave it to fall back
+        index.build(self._ready)  # a keying failure disables the index; reads then fall back
 
     def rearm_key_index(self, index_id: int) -> bool:
         """Re-enable *index_id*'s disabled index, repopulating from the current ready set.
@@ -829,15 +1238,32 @@ class _TokenStore:
         self._seq_of[id(token)] = seq
         if token.available_at == AVAILABLE_NOW:
             self._ready[seq] = token
-            for index in self._key_indexes.values():
-                index.add(seq, token)
-                index.compact(self._ready)
         else:
             self._push_timed((token.available_at, seq))
             self._cooling_by_seq[seq] = token
             self._compact_timed()
-        for join_index in self._join_indexes.values():
-            join_index.add(seq, token)
+        self._index_new(seq, token)
+
+    def _index_new(self, seq: int, token: Token) -> None:
+        """Add a token `append` just stored to every key index (if ready) and every join index.
+
+        An interrupt partway (a `BaseException` that is not an `Exception`) disables the
+        interrupted index and every one not yet updated before it propagates, so no index is left
+        serving without the token.
+        """
+        indexes: list[_KeyIndex | _JoinIndex] = []
+        if seq in self._ready:
+            indexes.extend(self._key_indexes.values())
+        indexes.extend(self._join_indexes.values())
+        done = 0
+        try:
+            for index in indexes:
+                index.add(seq, token)
+                done += 1
+        except BaseException:
+            for index in indexes[done:]:
+                index.disable()
+            raise
 
     def __len__(self) -> int:
         return len(self._ready) + len(self._cooling_by_seq)
@@ -999,14 +1425,7 @@ class _TokenStore:
         if k <= 0:
             return []
         taken: list[Token] = []
-        ready_pairs = list(itertools.islice(self._ready.items(), k))
-        for seq, token in ready_pairs:
-            del self._ready[seq]
-            del self._seq_of[id(token)]
-            taken.append(token)
-            self._unjoin(seq, token)
-        if ready_pairs:
-            self._reset_key_indexes_if_unready()
+        self._take_ready(list(itertools.islice(self._ready.items(), k)), taken)
         remaining = k - len(taken)
         if remaining > 0:
             matured = self._pop_matured_cooling(t_limit, remaining)
@@ -1018,6 +1437,45 @@ class _TokenStore:
             self._reset_if_untimed()
         self._reenable_join_indexes_if_empty()
         return taken
+
+    def _take_ready(self, ready_pairs: list[tuple[int, Token]], taken: list[Token]) -> None:
+        """Remove *ready_pairs* (seq, token) from the ready set into *taken*, and from every index.
+
+        Key entries go in one bulk removal after the loop (`_unkey_many`), or, when every ready
+        token goes, by clearing the key indexes. If the loop raises partway (a token object
+        deposited twice makes the `_seq_of` deletion raise), the entries of the tokens that
+        already left are deleted before the exception propagates, so each key index still
+        holds exactly the ready tokens.
+        """
+        whole = len(ready_pairs) == len(self._ready)
+        try:
+            for seq, token in ready_pairs:
+                del self._ready[seq]
+                del self._seq_of[id(token)]  # raises for a token object deposited twice
+                taken.append(token)
+                self._unjoin(seq, token)
+        except BaseException:
+            self._unkey_many([seq for seq, _ in ready_pairs if seq not in self._ready])
+            raise
+        if whole:
+            self._clear_key_indexes()
+        else:
+            self._unkey_many([seq for seq, _ in ready_pairs])
+
+    def _unkey_many(self, seqs: list[int]) -> None:
+        """Remove ready tokens that just left the store from every key index, in one bulk removal each."""
+        for index in self._key_indexes.values():
+            index.discard_many(seqs)
+
+    def _clear_key_indexes(self) -> None:
+        """Empty every key index, for a store that has just lost all of its ready tokens."""
+        for index in self._key_indexes.values():
+            index.clear()
+
+    def _unkey(self, seq: int) -> None:
+        """Remove a ready token that just left the store from every key index."""
+        for index in self._key_indexes.values():
+            index.discard(seq)
 
     def _unjoin(self, seq: int, token: Token) -> None:
         """Remove a token that just left the store from every join index."""
@@ -1032,17 +1490,28 @@ class _TokenStore:
                     join_index.clear()
 
     def drop(self, seq: int) -> None:
-        """Remove the token at *seq* from whichever set holds it (heap entry left lazily stale)."""
+        """Remove the token at *seq* from whichever set holds it, and from every index.
+
+        A timed token's heap entry is left lazily stale (see the class docstring).
+        """
+        if self._drop_unkeyed(seq):
+            self._unkey(seq)
+
+    def _drop_unkeyed(self, seq: int) -> bool:
+        """`drop` without the key-index removal; return whether *seq* was a ready token.
+
+        The caller must remove a ready token's key entries itself (see `_KeyIndex`).
+        """
         token = self._ready.pop(seq, None)
-        if token is None:
+        ready = token is not None
+        if not ready:
             token = self._cooling_by_seq.pop(seq, None)
             if token is None:
-                return
+                return False
             self._reset_if_untimed()
-        else:
-            self._reset_key_indexes_if_unready()
         self._unjoin(seq, token)
         self._reenable_join_indexes_if_empty()
+        return ready
 
     def _reset_if_untimed(self) -> None:
         """Empty both timed heaps and reset the split once the store holds no timed token."""
@@ -1051,30 +1520,36 @@ class _TokenStore:
             self._matured.clear()
             self._migrated_to = -math.inf
 
-    def _reset_key_indexes_if_unready(self) -> None:
-        """Empty every key index once the ready set is empty, so a drained place keeps no stale entries.
-
-        Every entry is stale at that point, and compaction runs only on a deposit, which may
-        never come or may only bring timed tokens. A disabled index already holds nothing.
-        """
-        if not self._ready:
-            for index in self._key_indexes.values():
-                index.clear()
-
     def remove_identity(self, tokens: Iterable[Token]) -> None:
-        """Remove each of *tokens* by object identity. Callers must validate presence first."""
-        for token in tokens:
-            seq = self._seq_of.pop(id(token), None)
-            if seq is not None:
-                self.drop(seq)
+        """Remove each of *tokens* by object identity. Callers must validate presence first.
+
+        The ready tokens' key entries go afterwards, even if the loop stops partway, so each key
+        index still holds exactly the ready tokens: one token's through `_unkey`, which finds its
+        entry by bisection, and several in one bulk removal (`_unkey_many`).
+        """
+        gone: list[int] = []
+        try:
+            for token in tokens:
+                seq = self._seq_of.pop(id(token), None)
+                if seq is not None and self._drop_unkeyed(seq):
+                    gone.append(seq)
+        finally:
+            if len(gone) == 1:
+                self._unkey(gone[0])
+            elif gone:
+                self._unkey_many(gone)
 
     def drop_all(self) -> None:
         """Remove every stored token, keeping key-index registrations but not their entries."""
-        for seq in [*self._ready, *self._cooling_by_seq]:
-            self.drop(seq)
+        self._clear_key_indexes()  # first, so each `drop` below finds no key entry left to delete
+        try:
+            for seq in [*self._ready, *self._cooling_by_seq]:
+                self.drop(seq)
+        except BaseException:
+            for index in self._key_indexes.values():
+                index.disable()  # cleared, but tokens are still ready: fall back, never read "none"
+            raise
         self._seq_of.clear()
-        for index in self._key_indexes.values():
-            index.clear()
         for join_index in self._join_indexes.values():
             join_index.clear()
 
@@ -1453,25 +1928,38 @@ class Place:
                 return []
             return self._store.peek_available(count, t_limit)
 
-    def register_key_index(self, index_id: int, key_fn: Callable[[Token], object]) -> None:
-        """Maintain a persistent ascending-key index over this place's ready tokens.
+    def register_key_index(
+        self, index_id: int, key_fn: Callable[[Token], object], accept: Callable[[Token], bool] | None = None
+    ) -> None:
+        """Maintain a persistent ascending-key index over the ready tokens *accept* takes.
 
-        Registered by the engine at net-build time for each [`InputArc`][cpnx.InputArc]
-        whose `key` is *certified* (see [`cpnx.certification`]) — an uncertified key is not
-        indexed, because keying happens on the deposit path where an unbounded callable
-        cannot be allowed to run. *index_id* identifies the registering arc; re-registering
-        the same id with a different function rebuilds the index, so reassigning `arc.key`
-        after construction stays correct. A disabled index can also be re-armed in place,
-        without changing the function, via [`rearm_key_index`][cpnx.Place.rearm_key_index]
-        (issue #34).
+        Registered by the engine for each [`InputArc`][cpnx.InputArc] whose `key` is
+        *certified* (see [`cpnx.certification`]), and whose `filter`, if any, is certified
+        too — an uncertified callable is not indexed, because keying happens on the deposit
+        path where an unbounded callable cannot be allowed to run. *index_id* identifies the
+        registering arc; re-registering the same id with a different key or *accept*
+        rebuilds the index, so reassigning `arc.key` or `arc.filter` after construction stays
+        correct. A disabled index can also be re-armed in place, without changing the
+        functions, via [`rearm_key_index`][cpnx.Place.rearm_key_index] (issue #34).
 
         Registration back-fills from the tokens already present, so it is safe on a
         non-empty place. This is a pure optimisation: every read through
         [`peek_by_key`][cpnx.Place.peek_by_key] can decline, and the engine then computes
         the same answer the slow way.
+
+        Args:
+            index_id: Identifies the index on this place; the engine uses `id(arc)`.
+            key_fn: The per-token sort key.
+            accept: The arc's `filter`, or `None` to index every ready token. Each token is
+                filtered at deposit when its answer cannot change, and then a token it
+                rejects is never keyed or stored; otherwise, as for a payload holding a
+                mutable object or a filter reading a variable that has been rebound, the
+                token is indexed and filtered at every read. Reads agree with a filter run
+                live, and must pass *accept* as their predicate (see
+                [`peek_by_key`][cpnx.Place.peek_by_key]).
         """
         with self._lock:
-            self._store.register_key_index(index_id, key_fn)
+            self._store.register_key_index(index_id, key_fn, accept)
 
     def rearm_key_index(self, index_id: int) -> bool:
         """Re-enable a disabled key-index for *index_id* and repopulate it from the ready set.
@@ -1493,8 +1981,8 @@ class Place:
         cooling tokens): this is specifically the state a keying failure leaves behind, which
         is reversible via [`rearm_key_index`][cpnx.Place.rearm_key_index] (issue #34). The
         engine reads it when reporting a selection fault, so the report mentions the lost
-        index only when one was actually lost — a raising `filter` never touches the index,
-        and an uncertified key never has one.
+        index only when one was actually lost: a raising key or `filter` disables it, since
+        both run at deposit, while an uncertified key or filter never has one.
         """
         with self._lock:
             index = self._store.key_index(index_id)
@@ -1509,8 +1997,13 @@ class Place:
         ordering — no index registered, the index disabled itself after a keying failure,
         or the place currently holds timed (cooling) tokens the index does not cover.
 
-        *predicate* is applied at pop: a rejected token is skipped but stays indexed, and
-        the scan continues past it, so a `filter` never causes a short read.
+        The engine registers each filtered arc's index with its `filter`
+        ([`register_key_index`][cpnx.Place.register_key_index]), so the index holds only
+        accepted tokens and the read never meets a rejected one. Such an index answers only
+        for that filter: with any other *predicate*, or none, this returns ``None``, because
+        the tokens the filter rejected are not in it. On an index registered without a
+        filter, *predicate* is applied during the read: a rejected token is skipped but stays
+        indexed, and the read continues past it, so a predicate never causes a short read.
         """
         with self._lock:
             if count <= 0:

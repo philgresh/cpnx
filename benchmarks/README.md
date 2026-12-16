@@ -13,6 +13,7 @@ python benchmarks/bench_cafe_concurrency.py
 python benchmarks/bench_resource_return.py
 python benchmarks/bench_shop_join.py
 python benchmarks/bench_self_join_chain.py
+python benchmarks/bench_key_index.py
 python benchmarks/bench_rush_rail.py
 python benchmarks/consensus/benchmark_consensus.py
 ```
@@ -37,7 +38,8 @@ Two tiers:
 | `bench_guard_join.py` | micro + macro | Binding-search cost of a guard join over a deep place ([#59](https://github.com/philgresh/cpnx/issues/59), cause C; [#64](https://github.com/philgresh/cpnx/issues/64)): N jobs matched to 8 workers on `wid`, once through an equality guard and once through `InputArc.join_key`. **probe**: per-call `_resolve_binding` when the head job matches (`hit`, must stay flat as `N` doubles) and when nothing matches (`miss`: linear with the guard, since `FIRST` inspects every candidate, and flat with `join_key`). **drive**: `drive_to_quiescence` until every job is matched, both ways. |
 | `bench_shop_join.py` | macro | Per-step cost of [#59](https://github.com/philgresh/cpnx/issues/59)'s job-shop net, where workers scale with jobs (one per 130), so both sides of the `resume` join grow with `N`. `drive_to_quiescence` per step, once with the original equality guard and once with `InputArc.join_key` ([ADR 0010](../docs/adr/0010-equi-join-index.md), [ADR 0011](../docs/adr/0011-incremental-join-key-match.md)). The `join_key` column must stay ~flat as `N` doubles. |
 | `bench_self_join_chain.py` | micro | A self-join reading one place with two `join_key` functions over a `manager == id` chain ([#78](https://github.com/philgresh/cpnx/issues/78), [ADR 0011](../docs/adr/0011-incremental-join-key-match.md)): per-call guard-free and guarded probes, `FIRST` firings with and without a guard, and a guard-free probe past a backlog of self-managed keys that fail Hall's condition. Every column must stay ~flat as `N` quadruples. |
-| `bench_rush_rail.py` | macro | A certified-key cafe queue that a FIFO runner also drains, held at a steady depth of 100 while up to 160 000 orders pass through it ([#93](https://github.com/philgresh/cpnx/issues/93) §1). Reports the key-index heap's size and memory after the run, plus µs/order, against a keyed-only control. The heap must stay near the depth as orders grow. |
+| `bench_key_index.py` | micro + macro | The place key index behind a certified `InputArc.key` ([ADR 0004](../docs/adr/0004-arc-selection-key-filter.md), [#93](https://github.com/philgresh/cpnx/issues/93)). **filter**: a keyed drain, and a single `peek_by_key`, with `R` tokens the arc's `filter` rejects in the place, all keyed below the tokens it takes. The index holds only accepted tokens, so both columns must stay flat as `R` grows. **deposit**: `fill` deposits `N` random keys into a keyed place; `fifo` holds a steady `D` tokens, depositing one and FIFO-retrieving one per step, and reports the index's size afterwards, which must equal `D`. |
+| `bench_rush_rail.py` | macro | A certified-key cafe queue that a FIFO runner also drains, held at a steady depth of 100 while up to 160 000 orders pass through it ([#93](https://github.com/philgresh/cpnx/issues/93) §1). Reports the key index's size and memory after the run, plus µs/order, against a keyed-only control. The index must equal the depth however many orders pass through. |
 | `bench_cafe_throughput.py` | macro | End-to-end throughput (`us/order`, `us/step`) of the cafe net processing N orders, swept over `N` and the binding regime. Reveals how per-step engine cost scales with marking depth. Single-worker by construction. |
 | `bench_cafe_concurrency.py` | macro | Wall-clock **makespan** against `max_workers`, swept over queue depth and guard regime. The only script here that says anything about parallelism. |
 | `bench_station_costs.py` | macro | µs/order against queue depth for each opt-in station's selection shape (certified vs. uncertified `key`, filter-only, timed×key), plus the arc-ordering and `binding_search_limit` search-budget sweeps. Answers the "Unmeasured combinations" audit below. |
@@ -175,7 +177,7 @@ cost was a `filter`-then-`key`-sort over the whole eligible pool (`engine._order
 re-run from scratch every firing. **That is now fixed.** Because the per-token
 `InputArc.key` (see [ADR 0004](../docs/adr/0004-arc-selection-key-filter.md)) exposes a
 value to index *on* — which the old opaque `list[Token] -> list[Token]` arc expression never
-did — a **certified** key is now served from a persistent `(key, seq)` min-heap maintained
+did — a **certified** key is now served from a persistent `(key, seq)` index maintained
 on the place across firings, so a firing reads only the leading tokens it can actually
 consume instead of sorting the marking:
 
@@ -585,42 +587,45 @@ the subnet's clock *value* (the parent's time never crosses the boundary) while 
 
 ## Stale key-index entries under a mixed drain (`bench_rush_rail.py`)
 
-A certified `key` is served from a `(key, seq)` min-heap that deletes lazily: an entry goes
-stale when its token leaves, and is dropped only when it reaches the top during a keyed read.
-The 🏃 rush rail is the cafe shape where that goes wrong. A triage barista reads the rail by
-key, an expo runner takes the oldest ticket, and steady arrivals hold the rail at 100 tickets.
-The runner's tickets leave stale entries deep in the heap, where keyed reads never reach.
-Before [#93] §1 nothing else removed them. `triage-only` is the control, with no runner.
+A certified `key` is served from a `(key, seq)` index on the place, and the place deletes a
+token's entry whenever the token leaves, however it leaves. The 🏃 rush rail is the cafe shape
+that tests this. A triage barista reads the rail by key, an expo runner takes the oldest
+ticket, and steady arrivals hold the rail at 100 tickets. The runner's tickets never pass
+through the index, so if any removal path skipped it, their entries would pile up.
+`triage-only` is the control, with no runner.
 
-Linux x86_64, 4 cores, CPython 3.13, one run each. The rail holds 100 tickets throughout, so
-entries above 100 are stale:
+In 0.8.0 the index was a min-heap that deleted lazily: an entry was dropped only when it
+reached the top during a keyed read, so the runner's entries stayed deep in the heap for good
+([#93]). The "0.8.0" columns below are that release; "now" is the current sorted index.
 
-| arm | orders | heap entries, before | after | heap KiB, before | after | µs/order, before | after |
+Linux x86_64, 4 cores, CPython 3.13, one run each, back to back. The rail holds 100 tickets
+throughout, so entries above 100 are stale:
+
+| arm | orders | index entries, 0.8.0 | now | index KiB, 0.8.0 | now | µs/order, 0.8.0 | now |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| runner | 10 000 | 2 111 | 197 | 296.9 | 27.7 | 343.1 | 358.1 |
-| runner | 40 000 | 8 098 | 218 | 1 138.8 | 30.7 | 352.7 | 346.6 |
-| runner | 160 000 | 32 095 | **215** | 4 513.4 | **30.2** | 342.2 | 345.4 |
-| triage-only | 160 000 | 102 | 102 | 14.3 | 14.3 | 346.2 | 345.9 |
+| runner | 10 000 | 2 111 | **100** | 296.9 | **14.1** | 470.5 | 414.9 |
+| runner | 40 000 | 8 098 | **100** | 1 138.8 | **14.1** | 436.5 | 432.8 |
+| runner | 160 000 | 32 095 | **100** | 4 513.4 | **14.1** | 430.5 | 423.0 |
+| triage-only | 160 000 | 102 | 100 | 14.3 | 14.1 | 423.5 | 426.3 |
 
-- **Memory: before the fix, the heap grew without bound. Now it stays flat.** Before the fix,
-  the runner arm's heap gained about 0.2 entries per order: about 40% of the runner's tickets
-  stayed stale. At 160 000 orders, 32 000 dead entries over 100 live tokens held 4.4 MiB, and
-  that grows linearly for as long as the cafe stays open. With compaction at `2 * live + 64`
-  entries, the heap stays at about 215 whatever the length of the run.
-- **Time: no change you can measure.** A heap push costs `log` of the heap size, and
-  log₂ 32 000 ≈ 15 against ≈ 8 is a few comparisons next to a ~345 µs firing. The µs/order
-  differences are within this machine's run-to-run noise in both directions. This fix bounds
-  memory; it does not speed anything up.
-- **The timed heaps, also bounded by the fix, do not show this growth in the cafe.** A keyed
-  place holding timed tokens falls back to a full-pool read on every firing (the timed×key
-  residual, [#25]), and that read discards every stale timed entry it passes. They grow when
-  timed tokens leave through `retrieve_specific` and nothing reads the place FIFO or in
-  full. Boundary queries alone do not clear them: with `earliest_cooling_after` called on
-  every third step, 100 live timed tokens left 77,018 stale `_matured` entries after
-  100,000 steps before the fix.
+- **Memory: the index holds exactly the rail's tickets.** In 0.8.0 the runner arm's heap
+  gained about 0.2 entries per order, because about 40% of the runner's tickets left a stale
+  entry. At 160 000 orders, 32 000 dead entries over 100 live tokens held 4.4 MiB, growing
+  linearly for as long as the cafe stayed open. Now every arm and every run length holds 100.
+- **Time: no difference you can measure.** Index upkeep is a few comparisons next to a
+  ~420 µs firing. The µs/order differences are within this machine's run-to-run noise in both
+  directions.
+- **The timed heaps do not show this growth in the cafe.** They still delete lazily, and are
+  bounded by compaction: a timed deposit rebuilds them once together they hold more than
+  `2 * live + 64` entries. A keyed place holding timed tokens falls back to a full-pool read
+  on every firing (the timed×key residual, [#25]), and that read discards every stale timed
+  entry it passes. Stale timed entries build up only when timed tokens leave through
+  `retrieve_specific` and nothing reads the place FIFO or in full. Boundary queries alone do
+  not clear them: with `earliest_cooling_after` called on every third step, 100 live timed
+  tokens left 77,018 stale `_matured` entries after 100,000 steps in 0.8.0.
 
-To reproduce the "before" columns, point the script at a checkout without the fix:
-`CPNX_SRC=/path/to/old/src python benchmarks/bench_rush_rail.py`.
+To reproduce the "0.8.0" columns, point the script at that release's source:
+`CPNX_SRC=/path/to/v0.8.0/src python benchmarks/bench_rush_rail.py`.
 
 [#18]: https://github.com/philgresh/cpnx/issues/18
 [#25]: https://github.com/philgresh/cpnx/issues/25
