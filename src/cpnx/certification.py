@@ -60,6 +60,7 @@ import types
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import cast
 
 from .sandbox import SandboxEvaluator, _alike_note, _callable_nodes_or_empty
 from .tokens import FrozenDict
@@ -152,6 +153,89 @@ def _is_immutable(value: object) -> bool:
     if isinstance(value, _FROZEN_MAPPINGS):
         return all(_is_immutable(key) and _is_immutable(item) for key, item in value.items())
     return False
+
+
+#: What `read_bindings` records: ``(holder, name, value)``, where *holder* is a module's globals
+#: with *name* the global read, or a closure cell with *name* ``None``; *value* is what the read
+#: gives now, or `_ABSENT` when there is nothing bound there.
+Binding = tuple[object, "str | None", object]
+
+#: Stands for "nothing bound" in a `Binding`, so that binding a name later counts as a change.
+_ABSENT = object()
+
+
+def _code_names(code: types.CodeType) -> set[str]:
+    """Every global or attribute name *code* reads, including in the code of nested comprehensions and lambdas."""
+    names: set[str] = set()
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        names.update(current.co_names)
+        pending.extend(const for const in current.co_consts if isinstance(const, types.CodeType))
+    return names
+
+
+def _cell_value(cell: types.CellType) -> object:
+    """What *cell* holds, or `_ABSENT` while it is empty."""
+    try:
+        return cell.cell_contents
+    except ValueError:
+        return _ABSENT
+
+
+def read_bindings(func: Callable) -> "tuple[Binding, ...] | None":
+    """The globals and closure cells *func* reads at call time, with their values now.
+
+    Follows the functions and methods it can reach through them, as certification does.
+    Late binding (see the module docstring) means a certified callable can still give a
+    different answer once one of these is rebound; `bindings_unchanged` tells whether that has
+    happened. Attribute names are recorded too, as globals that are usually absent: telling
+    them apart from global reads would need the AST, and a needless entry only costs a lookup.
+
+    Returns ``None`` when the reads cannot all be listed: *func*, or something it reaches, is
+    neither a function nor a method bound to a deeply immutable object, so its answer can change
+    in ways no binding shows.
+    """
+    bindings: list[Binding] = []
+    seen: set[int] = set()
+    pending: list[object] = [func]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if inspect.ismethod(current):
+            if not _is_immutable(current.__self__):
+                return None
+            pending.append(current.__func__)
+        elif inspect.isfunction(current):
+            pending.extend(_function_bindings(current, bindings))
+        else:
+            return None
+    return tuple(bindings)
+
+
+def _function_bindings(func: types.FunctionType, bindings: list[Binding]) -> list[object]:
+    """Append what *func* reads to *bindings*; return the functions and methods among the values."""
+    start = len(bindings)
+    globals_ = func.__globals__
+    for name in sorted(_code_names(func.__code__)):
+        bindings.append((globals_, name, globals_.get(name, _ABSENT)))
+    for cell in func.__closure__ or ():
+        bindings.append((cell, None, _cell_value(cell)))
+    return [value for _, _, value in bindings[start:] if inspect.isfunction(value) or inspect.ismethod(value)]
+
+
+def bindings_unchanged(bindings: "tuple[Binding, ...]") -> bool:
+    """Whether every binding `read_bindings` recorded still holds the same object."""
+    for holder, name, value in bindings:
+        if name is None:
+            current = _cell_value(cast("types.CellType", holder))
+        else:
+            current = cast("dict[str, object]", holder).get(name, _ABSENT)
+        if current is not value:
+            return False
+    return True
 
 
 def _param_names(node: ast.AST) -> frozenset[str]:

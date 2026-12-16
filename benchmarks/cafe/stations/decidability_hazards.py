@@ -214,6 +214,7 @@ _DEFAULT_RANDOMORG_USER_AGENT = "cpnx-demo (+https://github.com/philgresh/cpnx)"
 def _randomorg_user_agent() -> str:
     return os.environ.get("CPNX_RANDOMORG_USER_AGENT", "").strip() or _DEFAULT_RANDOMORG_USER_AGENT
 
+
 #: Map a small random integer to a simulated loyalty-service outcome. The range is kept
 #: tiny (0..3, i.e. 2 bits/draw) on purpose: fewer bits drawn is fewer bits charged
 #: against random.org's daily per-IP quota.

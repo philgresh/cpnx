@@ -27,6 +27,7 @@ Both groups are needed, for different reasons.
 
 import math
 import random
+import sys
 import time
 
 import pytest
@@ -1173,8 +1174,9 @@ class TestSortedKeyIndexReviewFixes:
             assert entries._maxes == [sub[-1] for sub in entries._lists]
             assert len(entries) == len(place)
 
-    def test_removal_falls_back_to_the_scan_when_bisection_raises(self):
+    def test_removal_falls_back_to_the_scan_when_bisection_raises(self, monkeypatch):
         """NaN can steer bisection into comparing incomparable keys; removal must still work."""
+        full_scans = record_full_scans(monkeypatch)
         place = Place("q")
         place.register_key_index(1, lambda t: t.payload["k"])
         tokens = [Token(payload={"k": k}) for k in ((1, "a"), (math.nan, 0), (2, 0), (1, 3))]
@@ -1185,6 +1187,29 @@ class TestSortedKeyIndexReviewFixes:
         place.retrieve_specific([tokens[0]])
         assert not index.disabled
         assert len(index) == len(place) == 3
+        assert full_scans == ["_scan"], "one token leaves through the single removal, which scans"
+
+    def test_retrieving_one_token_among_nan_keys_skips_the_bulk_fallback(self, monkeypatch):
+        """One token leaves through `_unkey`: the bulk fallback would rewrite the whole index."""
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 4)
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        tokens = [Token(payload={"k": math.nan if i % 2 else float(i)}) for i in range(200)]
+        for token in tokens:
+            place.deposit(token)
+        bulk: list[int] = []
+        real = places_module._SortedEntries.remove_many
+
+        def spy(self, entries):
+            bulk.append(len(entries))
+            return real(self, entries)
+
+        monkeypatch.setattr(places_module._SortedEntries, "remove_many", spy)
+        for token in tokens[50:60]:
+            place.retrieve_specific([token])
+        assert bulk == [], "each token left through the single removal"
+        index = place._store.key_index(1)
+        assert not index.disabled and len(index) == len(place) == 190
 
     def test_draining_every_ready_token_clears_the_index(self):
         place = Place("q")
@@ -1696,6 +1721,23 @@ class TestInterruptsLeaveTheIndexSafe:
             place.deposit(Token(payload={"k": 99}))
         self._assert_disabled_then_rearms(place, monkeypatch, 21)
 
+    def test_an_interrupted_deposit_disables_every_index_not_yet_updated(self, monkeypatch):
+        """Only the interrupted index would disable itself; the ones after it never see the token."""
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        place.register_key_index(2, lambda t: -t.payload["k"])
+        place.register_join_index(3, lambda t: t.payload["k"] % 2)
+        for i in range(10):
+            place.deposit(Token(payload={"k": i}))
+        self._interrupt_once(monkeypatch, "add")
+        with pytest.raises(KeyboardInterrupt):
+            place.deposit(Token(payload={"k": 99}))
+        store = place._store
+        assert len(place) == 11
+        assert store.key_index(1).disabled and store.key_index(2).disabled
+        assert store._join_indexes[3].disabled
+        assert place.peek_by_key(2, 20) is None, "no index serves without the new token"
+
     def test_retrieve_specific_stopped_partway_keeps_the_index_exact(self, monkeypatch):
         """Tokens that already left lose their entries even when the loop stops partway."""
         place = Place("q")
@@ -1733,14 +1775,14 @@ class TestIndexHoldsOnlyAcceptedTokens:
 
     @staticmethod
     def _counting(fn):
-        calls = 0
+        # A list, not a rebound int: the index watches the cells its filter reads (`_watch`).
+        calls = [0]
 
         def counted(token):
-            nonlocal calls
-            calls += 1
+            calls[0] += 1
             return fn(token)
 
-        return counted, lambda: calls
+        return counted, lambda: calls[0]
 
     def test_rejected_tokens_are_not_indexed_and_reads_never_refilter(self):
         place = Place("q")
@@ -1753,8 +1795,17 @@ class TestIndexHoldsOnlyAcceptedTokens:
         assert len(index) == len(index._entry_of) == 4
         assert calls() == 7, "the filter runs once per deposit"
         assert [t.payload["p"] for t in place.peek_by_key(1, 10, accept)] == [0, 2, 4, 6]
-        assert [t.payload["p"] for t in place.peek_by_key(1, 10)] == [0, 2, 4, 6]
         assert calls() == 7, "reads walk only accepted entries and never call the filter"
+
+    @pytest.mark.parametrize("predicate", [None, odd_priority], ids=["none", "another"])
+    def test_a_read_for_another_predicate_falls_back(self, predicate):
+        """The index lacks the tokens its filter rejected, so it cannot answer for another predicate."""
+        place = Place("q")
+        place.register_key_index(1, priority_key, even_filter)
+        for p in range(6):
+            place.deposit(Token(payload={"p": p}))
+        assert place.peek_by_key(1, 10, predicate) is None
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, even_filter)] == [0, 2, 4]
 
     def test_a_key_that_raises_only_on_rejected_tokens_leaves_the_index_serving(self):
         """A rejected token is never keyed, so a key that cannot handle it never fails."""
@@ -1764,7 +1815,7 @@ class TestIndexHoldsOnlyAcceptedTokens:
         for p in (3, 1, 2):
             place.deposit(Token(payload={"p": p}))
         assert not place.key_index_disabled(1)
-        assert [t.payload["p"] for t in place.peek_by_key(1, 5)] == [1, 2, 3]
+        assert [t.payload["p"] for t in place.peek_by_key(1, 5, not_hidden)] == [1, 2, 3]
 
     def test_a_raising_filter_disables_the_index_and_is_reported(self, monkeypatch):
         monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
@@ -1783,7 +1834,8 @@ class TestIndexHoldsOnlyAcceptedTokens:
         assert index.disabled and index._bad_seq == place._store._seq_of[id(bad)]
         net.deposit("in", Token(payload={"p": 2}))
         net.drive_to_quiescence(inline_actions=True)
-        assert errors, "the fallback meets the raising filter and reports it"
+        assert len(errors) == 1, "the fallback meets the raising filter and reports it once"
+        assert "disabled that arc's place key-index" in str(errors[0])
         assert len(net.places["out"]) == 0
 
         place.retrieve_specific([bad])
@@ -1803,11 +1855,11 @@ class TestIndexHoldsOnlyAcceptedTokens:
         for p in range(6):
             net.deposit("in", Token(payload={"p": p}))
         net._ensure_key_index(arc, place)
-        assert [t.payload["p"] for t in place.peek_by_key(id(arc), 6)] == [0, 2, 4]
+        assert [t.payload["p"] for t in place.peek_by_key(id(arc), 6, arc.filter)] == [0, 2, 4]
 
         arc.filter = odd_priority
         net._ensure_key_index(arc, place)
-        assert [t.payload["p"] for t in place.peek_by_key(id(arc), 6)] == [1, 3, 5]
+        assert [t.payload["p"] for t in place.peek_by_key(id(arc), 6, arc.filter)] == [1, 3, 5]
 
         arc.filter = None
         net._ensure_key_index(arc, place)
@@ -1835,4 +1887,201 @@ class TestIndexHoldsOnlyAcceptedTokens:
         accepted = {seq for seq, token in store._ready.items() if even_filter(token)}
         assert set(index._entry_of) == accepted == {seq for _, seq in index._entries}
         expected = sorted((t for s, t in store._ready.items() if s in accepted), key=priority_key)
-        assert place.peek_by_key(1, 20) == expected
+        assert place.peek_by_key(1, 20, even_filter) == expected
+
+
+#: Rebound by `TestFilterAnswersThatChange`, as a late-bound threshold would be.
+_THRESHOLD = 5
+
+
+def under_threshold(token: Token) -> bool:
+    """Accept a token whose priority is below the module-level `_THRESHOLD`, read at call time."""
+    return token.payload["p"] < _THRESHOLD
+
+
+class _Job:
+    """A mutable object held in a frozen payload, as a job with a cancel flag would be."""
+
+    def __init__(self, ready: bool = True) -> None:
+        self.ready = ready
+
+    def __hash__(self) -> int:
+        return id(self)
+
+
+def job_ready(token: Token) -> bool:
+    return token.payload["job"].ready
+
+
+class TestFilterAnswersThatChange:
+    """A filter's answer can change after deposit, and the index serves what a live filter would.
+
+    Each case fires as 0.8.0 does, where the filter ran on every read.
+    """
+
+    @staticmethod
+    def _net(filter_fn) -> "tuple[PetriNet, InputArc]":
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        net.add_place(Place("out"))
+        arc = InputArc("in", key=priority_key, filter=filter_fn)
+        net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
+        return net, arc
+
+    @staticmethod
+    def _fired(net: PetriNet) -> list[int]:
+        net.drive_to_quiescence(inline_actions=True)
+        return sorted(t.payload["p"] for t in net.places["out"].tokens)
+
+    def test_a_job_cancelled_while_waiting_is_skipped_and_the_rest_fire(self):
+        net, arc = self._net(job_ready)
+        jobs = [_Job() for _ in range(10)]
+        for p, job in enumerate(jobs):
+            net.deposit("in", Token(payload={"p": p, "job": job}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        jobs[0].ready = False
+        assert self._fired(net) == list(range(1, 10))
+        assert not net.places["in"].key_index_disabled(id(arc))
+
+    def test_a_job_that_becomes_ready_after_deposit_fires(self):
+        net, arc = self._net(job_ready)
+        jobs = [_Job(ready=p != 3) for p in range(10)]
+        for p, job in enumerate(jobs):
+            net.deposit("in", Token(payload={"p": p, "job": job}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        assert self._fired(net) == [p for p in range(10) if p != 3]
+        jobs[3].ready = True
+        net.deposit("in", Token(payload={"p": 10, "job": _Job()}))
+        assert self._fired(net) == list(range(11))
+
+    def test_raising_a_rebound_threshold_admits_the_tokens_waiting(self, monkeypatch):
+        net, arc = self._net(under_threshold)
+        place = net.places["in"]
+        for p in range(10):
+            net.deposit("in", Token(payload={"p": p}))
+        assert net._ensure_key_index(arc, place) is True
+        assert self._fired(net) == [0, 1, 2, 3, 4]
+        monkeypatch.setattr(sys.modules[__name__], "_THRESHOLD", 10)
+        net.deposit("in", Token(payload={"p": 10}))
+        assert self._fired(net) == list(range(10))
+        assert [t.payload["p"] for t in place.tokens] == [10]
+
+    def test_lowering_a_rebound_threshold_holds_back_tokens_already_accepted(self, monkeypatch):
+        place = Place("q")
+        place.register_key_index(1, priority_key, under_threshold)
+        for p in range(8):
+            place.deposit(Token(payload={"p": p}))
+        monkeypatch.setattr(sys.modules[__name__], "_THRESHOLD", 2)
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, under_threshold)] == [0, 1]
+
+    def test_a_deposit_between_two_rebindings_is_classified_again(self, monkeypatch):
+        """A rebinding that is undone before any read still rebuilds: a deposit saw it."""
+        place = Place("q")
+        place.register_key_index(1, priority_key, under_threshold)
+        for p in (1, 6):
+            place.deposit(Token(payload={"p": p}))
+        module = sys.modules[__name__]
+        monkeypatch.setattr(module, "_THRESHOLD", 10)
+        place.deposit(Token(payload={"p": 7}))  # accepted while the threshold is 10
+        monkeypatch.setattr(module, "_THRESHOLD", 5)
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, under_threshold)] == [1]
+
+    def test_a_rebound_closure_variable_is_seen(self):
+        place = Place("q")
+        limit = 3
+
+        def below_limit(token: Token) -> bool:
+            return token.payload["p"] < limit
+
+        place.register_key_index(1, priority_key, below_limit)
+        for p in range(6):
+            place.deposit(Token(payload={"p": p}))
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, below_limit)] == [0, 1, 2]
+        limit = 5
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, below_limit)] == [0, 1, 2, 3, 4]
+
+    def test_reads_rebuild_nothing_while_nothing_is_rebound(self, monkeypatch):
+        builds: list[int] = []
+        original = places_module._KeyIndex.build
+
+        def counting_build(self, ready):
+            builds.append(len(ready))
+            return original(self, ready)
+
+        monkeypatch.setattr(places_module._KeyIndex, "build", counting_build)
+        place = Place("q")
+        place.register_key_index(1, priority_key, under_threshold)
+        for p in range(10):
+            place.deposit(Token(payload={"p": p}))
+            place.peek_by_key(1, 3, under_threshold)
+        assert builds == [0], "only the registration builds"
+        place.retrieve(2)
+        place.peek_by_key(1, 3, under_threshold)
+        assert builds == [0]
+
+    def test_a_rebuild_reuses_the_keys_it_holds(self, monkeypatch):
+        keyed: list[int] = []
+
+        def counting_key(token: Token) -> int:
+            keyed.append(token.payload["p"])
+            return token.payload["p"]
+
+        place = Place("q")
+        place.register_key_index(1, counting_key, under_threshold)
+        for p in range(8):
+            place.deposit(Token(payload={"p": p}))
+        assert sorted(keyed) == [0, 1, 2, 3, 4]
+        monkeypatch.setattr(sys.modules[__name__], "_THRESHOLD", 7)
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, under_threshold)] == list(range(7))
+        assert sorted(keyed) == [0, 1, 2, 3, 4, 5, 6], "only the newly accepted tokens are keyed"
+
+    def test_only_tokens_with_a_mutable_payload_are_filtered_at_read(self):
+        calls = [0]
+
+        def counted(token: Token) -> bool:
+            calls[0] += 1
+            return "job" not in token.payload or token.payload["job"].ready
+
+        place = Place("q")
+        place.register_key_index(1, priority_key, counted)
+        for p in range(6):
+            place.deposit(Token(payload={"p": p}))
+        place.deposit(Token(payload={"p": 6, "job": _Job(ready=False)}))
+        index = place._store.key_index(1)
+        assert len(index._live) == 1
+        before = calls[0]
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, counted)] == list(range(6))
+        assert calls[0] - before == 1, "the read runs the filter on the one mutable payload only"
+
+    def test_a_filter_whose_reads_cannot_be_listed_runs_at_every_read(self):
+        class Gate:
+            def __init__(self) -> None:
+                self.limit = 2
+
+            def accept(self, token: Token) -> bool:
+                return token.payload["p"] < self.limit
+
+        gate = Gate()
+        place = Place("q")
+        place.register_key_index(1, priority_key, gate.accept)
+        for p in range(5):
+            place.deposit(Token(payload={"p": p}))
+        index = place._store.key_index(1)
+        assert index._all_live and len(index) == 5
+        accept = index.accept
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, accept)] == [0, 1]
+        gate.limit = 4
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, accept)] == [0, 1, 2, 3]
+
+    def test_live_tokens_leave_the_live_set_with_their_entries(self):
+        place = Place("q")
+        place.register_key_index(1, priority_key, job_ready)
+        tokens = [Token(payload={"p": p, "job": _Job()}) for p in range(6)]
+        for token in tokens:
+            place.deposit(token)
+        index = place._store.key_index(1)
+        place.retrieve(2)
+        place.retrieve_specific([tokens[4]])
+        assert index._live == set(index._entry_of) and len(index._live) == 3
+        place.retrieve_all()
+        assert index._live == set() == set(index._entry_of)

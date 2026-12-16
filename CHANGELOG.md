@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   served from an index on the place (`places._KeyIndex`). It was a min-heap over every ready
   token, so a read popped every token the arc's `filter` rejected and pushed it back
   afterwards, at O(log n) each. Each arc's index now holds only the tokens its `filter`
-  accepts, decided once per token at deposit, in a sorted sequence (`places._SortedEntries`:
+  accepts, decided at deposit, in a sorted sequence (`places._SortedEntries`:
   a list of sorted sublists of up to about 2,000 entries, stdlib-only). A read takes tokens
   from the front without meeting a rejected one: reading one token with 10,000 rejected ones
   in the place went from ~7,700 µs to ~0.5 µs, and a keyed drain behind 10,000 rejected
@@ -26,6 +26,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tokens and 2 µs more at 100,000. The `(key, seq)` order, ties in insertion order, is
   unchanged, as are the self-disabling on a raising key and the rate-limited re-arm.
   `benchmarks/bench_key_index.py` measures both sides.
+
+  The filter's answer stays live, as it was when every read ran it. A filter that reads a
+  variable rebound later, such as a threshold, rebuilds the index at the next read, once
+  per rebinding, reusing the keys it holds. A token whose payload holds a mutable object,
+  such as a job whose `cancelled` flag flips while it waits, is indexed whatever the filter
+  says, and the filter runs on it at every read, as it did before. So waiting jobs still fire
+  when an earlier one is cancelled, and a token the filter rejected at deposit still fires
+  once it would accept it.
+
+  **A `filter` that raises now stops a keyed arc as soon as the token it raises on is
+  deposited.** The index runs the filter at deposit, so the raise disables it, and the
+  per-firing sort that takes over meets the same token, reports once through `on_error`, and
+  leaves the arc unsatisfiable until the token leaves, as the `InputArc.filter` docs have
+  always said. With five good tokens ahead of one the filter raises on, 0.8.0 fired the five
+  and then raised `KeyError` out of `drive_to_quiescence()`; now none fire.
 
   **Incomparable keys among the accepted tokens are now met at deposit.** A sorted insert
   compares a new key with its neighbours, wherever it sorts, so two waiting tokens whose keys

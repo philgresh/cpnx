@@ -21,9 +21,10 @@ import operator
 import threading
 import time
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from typing import Any, ClassVar, cast
 
+from cpnx.certification import Binding, _is_immutable, bindings_unchanged, read_bindings
 from cpnx.tokens import AVAILABLE_NOW, Token
 
 _seq_key = operator.itemgetter(0)
@@ -241,6 +242,21 @@ def _is_bloated(entries: int, live: int) -> bool:
     return entries > 2 * live + _STALE_ENTRY_SLACK
 
 
+class _EverySeq:
+    """A container holding every seq, for a key index whose read predicate runs on every token."""
+
+    __slots__ = ()
+
+    def __contains__(self, seq: object) -> bool:
+        return True
+
+    def __bool__(self) -> bool:
+        return True
+
+
+_EVERY_SEQ = _EverySeq()
+
+
 class _KeyIndex:
     """A persistent ``(key, seq)`` sorted sequence over one [`_TokenStore`][]'s ready tokens.
 
@@ -248,6 +264,25 @@ class _KeyIndex:
     once per token at deposit, and a token it rejects is never keyed or stored: its key cannot
     fail or meet another key, and reads never walk past it. Below, "the ready tokens" means
     the ready tokens `accept` takes.
+
+    **A filter whose answer changes.** A filter's answer is not fixed at deposit, and the
+    index keeps up with it in two ways, so it serves what a filter applied at read would:
+
+    - *Rebinding.* Late binding (see `cpnx.certification`) lets a certified filter read a
+      global or closure variable that is rebound later, such as a threshold. `_watch` holds
+      what `accept` read when the index was built (`read_bindings`). A deposit that finds one
+      rebound marks the index `_stale`, and the next read rebuilds it under the new values,
+      reusing the keys it holds. That costs one pass over the ready tokens per change, not
+      per read.
+    - *Mutable payloads.* A token payload is frozen, but it may hold an object that is not,
+      such as a job whose `cancelled` flag flips. A token whose payload is not deeply
+      immutable is indexed whatever `accept` says now, and its seq goes in `_live`; reads
+      apply `accept` to those tokens only. When `accept`'s reads cannot be listed
+      (`read_bindings` returns ``None``, as for a method of a mutable object), every token is
+      treated this way.
+
+    Such a token is keyed even when `accept` would reject it, so its key can fail or meet
+    another, which disables the index as it would for an accepted token.
 
     Each ready token's key is computed exactly once, at deposit (not re-derived per firing),
     and its entry is deleted **eagerly** when it leaves the ready set, so the index always
@@ -292,7 +327,19 @@ class _KeyIndex:
     the rate limit.
     """
 
-    __slots__ = ("key_fn", "accept", "_entries", "_entry_of", "disabled", "_last_build", "_bad_seq")
+    __slots__ = (
+        "key_fn",
+        "accept",
+        "_entries",
+        "_entry_of",
+        "disabled",
+        "_last_build",
+        "_bad_seq",
+        "_watch",
+        "_stale",
+        "_live",
+        "_all_live",
+    )
 
     def __init__(self, key_fn: Callable[[Token], object], accept: Callable[[Token], bool] | None = None) -> None:
         self.key_fn = key_fn
@@ -302,6 +349,23 @@ class _KeyIndex:
         self.disabled = False
         self._last_build: int = 0
         self._bad_seq: int | None = None
+        self._watch: tuple[Binding, ...] | None = None
+        self._stale = False
+        self._live: set[int] = set()
+        self._all_live = False
+        self._watch_accept()
+
+    def _watch_accept(self) -> None:
+        """Record what `accept` reads now, so a later rebinding shows (see the class docstring)."""
+        self._stale = False
+        if self.accept is None:
+            return
+        self._watch = read_bindings(self.accept)
+        self._all_live = self._watch is None
+
+    def _accept_rebound(self) -> bool:
+        """Whether something `accept` reads has been rebound since `_watch_accept`."""
+        return self._stale or (self._watch is not None and not bindings_unchanged(self._watch))
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -310,17 +374,28 @@ class _KeyIndex:
         """Discard every entry, for a store that has just dropped all of its tokens."""
         self._entries = _SortedEntries()
         self._entry_of = {}
+        self._live = set()
         self._bad_seq = None
+        if self._accept_rebound():
+            self._watch_accept()  # no token is left that was classified under the old values
 
-    def _entry_for(self, seq: int, token: Token) -> "_KeyEntry | None":
-        """*token*'s entry, or ``None`` if `accept` rejects it, which keeps it out of the index.
+    def _entry_for(
+        self, seq: int, token: Token, known: "dict[int, _KeyEntry] | None" = None
+    ) -> "tuple[_KeyEntry | None, bool]":
+        """*token*'s entry and whether `accept` must run on it at read (see the class docstring).
 
-        A rejected token is never keyed, so its key cannot fail or meet another. Raises
-        whatever `accept` or `key_fn` raises.
+        The entry is ``None`` if `accept` rejects the token, which keeps it out of the index: a
+        rejected token is never keyed, so its key cannot fail or meet another. *known* holds
+        entries already computed, whose keys are reused. Raises whatever `accept` or `key_fn`
+        raises.
         """
-        if self.accept is not None and not self.accept(token):
-            return None
-        return (self.key_fn(token), seq)
+        live = False
+        if self.accept is not None:
+            live = self._all_live or not _is_immutable(token.payload)
+            if not live and not self.accept(token):
+                return None, False
+        old = known.get(seq) if known else None
+        return (old[0] if old is not None else self.key_fn(token), seq), live
 
     def add(self, seq: int, token: Token) -> bool:
         """Index *token* under *seq*, unless `accept` rejects it.
@@ -330,8 +405,9 @@ class _KeyIndex:
         """
         if self.disabled:
             return False
+        self._stale = self._accept_rebound()  # the next read rebuilds; see the class docstring
         try:
-            entry = self._entry_for(seq, token)
+            entry, live = self._entry_for(seq, token)
         except Exception:
             self.disable()
             self._bad_seq = seq
@@ -344,6 +420,8 @@ class _KeyIndex:
         try:
             self._entries.add(entry)
             self._entry_of[seq] = entry
+            if live:
+                self._live.add(seq)
         except Exception:
             self.disable()
             return False
@@ -356,6 +434,8 @@ class _KeyIndex:
         """Remove the entries for *seqs* that have one, as `discard` does, in one bulk removal."""
         try:
             entries = [entry for seq in seqs if (entry := self._entry_of.pop(seq, None)) is not None]
+            if self._live:
+                self._live.difference_update(entry[1] for entry in entries)
             self._entries.remove_many(entries)
         except Exception:
             self.disable()
@@ -368,6 +448,7 @@ class _KeyIndex:
         try:
             entry = self._entry_of.pop(seq, None)
             if entry is not None:
+                self._live.discard(seq)
                 self._entries.remove(entry)
         except Exception:
             self.disable()
@@ -381,6 +462,7 @@ class _KeyIndex:
             for entry in entries:
                 if self._entry_of.get(entry[1]) is entry:
                     del self._entry_of[entry[1]]
+                self._live.discard(entry[1])
             self._entries.remove_many(entries)
         except Exception:
             self.disable()
@@ -394,26 +476,33 @@ class _KeyIndex:
         Keys every token in *ready* that `accept` takes, in *ready* order, stopping at the first
         whose `accept` or key raises (recorded in `_bad_seq`), then sorts once, so a rebuild
         costs one sort rather than an insert per token. A sort that meets incomparable keys
-        disables the index too. The index stays
-        disabled until both of its structures are assigned, so an interrupt partway leaves it
-        disabled and empty, never enabled and partly built.
+        disables the index too. A token that already has an entry keeps its key, since a key is
+        computed once, at deposit; only `accept` runs again. The index stays disabled until its
+        structures are assigned, so an interrupt partway leaves it disabled and empty, never
+        enabled and partly built.
         """
+        known = self._entry_of
         self.disable()
+        self._watch_accept()
         entry_of: dict[int, _KeyEntry] = {}
+        live: set[int] = set()
         for seq, token in ready.items():
             try:
-                entry = self._entry_for(seq, token)
+                entry, is_live = self._entry_for(seq, token, known)
             except Exception:
                 self._bad_seq = seq
                 return False
             if entry is not None:
                 entry_of[seq] = entry
+                if is_live:
+                    live.add(seq)
         try:
             entries = sorted(entry_of.values())
         except Exception:
             return False
         self._entries = _SortedEntries(entries)
         self._entry_of = entry_of
+        self._live = live
         self.disabled = False
         return True
 
@@ -422,6 +511,7 @@ class _KeyIndex:
         self.disabled = True
         self._entries = _SortedEntries()
         self._entry_of = {}
+        self._live = set()
 
     def rearm(self, ready: "OrderedDict[int, Token]", deposit_clock: int) -> bool:
         """Re-enable a disabled index and repopulate it from *ready*; return whether it is
@@ -445,6 +535,17 @@ class _KeyIndex:
         self._last_build = deposit_clock
         return self.build(ready)
 
+    def _ready_for(self, predicate: Callable[[Token], bool] | None, ready: "OrderedDict[int, Token]") -> bool:
+        """Whether the index can answer a read with *predicate*, rebuilding it first if `accept` was rebound.
+
+        With an `accept`, only a read for `accept` itself can be answered (see `peek_ordered`).
+        """
+        if self.accept is None:
+            return True
+        if predicate is not self.accept:
+            return False
+        return not self._accept_rebound() or self.build(ready)
+
     def peek_ordered(
         self,
         ready: "OrderedDict[int, Token]",
@@ -453,40 +554,57 @@ class _KeyIndex:
     ) -> list[Token] | None:
         """Return up to *k* ready tokens in ascending key order, non-destructively.
 
-        ``None`` means "index unusable — fall back". The index holds only the tokens `accept`
-        takes, so with an `accept` the walk never meets a rejected token. *predicate*, if
-        given and not `accept` itself, is applied during the walk: a token it rejects is
-        skipped but **stays indexed** (it may satisfy a different arc, or the same arc
-        later), and the walk continues past it, so a highly selective predicate degrades to a
-        full ordered walk rather than silently returning short.
+        ``None`` means "index unusable — fall back". With an `accept`, *predicate* must be
+        `accept` itself, since the index lacks the tokens `accept` rejected and so cannot
+        answer for another predicate (or none); otherwise this returns ``None``. A rebound
+        read first rebuilds the index, and `accept` runs on the `_live` tokens only (see the
+        class docstring). Without an `accept`, *predicate*, if given, is applied to every
+        token the walk meets.
 
-        The walk changes nothing, so a rejected token costs one step and an exception out of
-        *predicate* leaves the index intact for the fallback path to re-derive.
+        A token the predicate rejects is skipped but **stays indexed** (it may satisfy a
+        different arc, or the same arc later), and the walk continues past it, so a highly
+        selective predicate degrades to a full ordered walk rather than silently returning
+        short. The walk changes nothing, so an exception out of *predicate* leaves the index
+        intact for the fallback path to re-derive.
 
         Every removal path deletes a token's entry (see the class docstring), so an entry whose
         seq is not in *ready* should never exist. As a safeguard, the walk skips any such entry
         and deletes it afterwards (`_drop_dead`), rather than raising `KeyError` on every later
         read.
         """
-        if self.disabled:
+        if self.disabled or not self._ready_for(predicate, ready):
             return None
         if k <= 0:
             return []
-        if predicate is self.accept:
-            predicate = None  # already applied at deposit
+        # The seqs *predicate* must run on: `_live` with an `accept`, which all the others passed.
+        checked: Container[int] = _EVERY_SEQ if self.accept is None else self._live
+        found, dead = self._walk(ready, k, predicate if checked else None, checked)
+        if dead:
+            self._drop_dead(dead)
+        return found
+
+    def _walk(
+        self,
+        ready: "OrderedDict[int, Token]",
+        k: int,
+        predicate: Callable[[Token], bool] | None,
+        checked: Container[int],
+    ) -> "tuple[list[Token], list[_KeyEntry]]":
+        """Walk the entries for up to *k* ready tokens; return them and the dead entries met.
+
+        *predicate* runs only on the seqs in *checked*; every other token is taken.
+        """
         found: list[Token] = []
         dead: list[_KeyEntry] = []
         for entry in self._entries:
             token = ready.get(entry[1])
             if token is None:
                 dead.append(entry)
-            elif predicate is None or predicate(token):
+            elif predicate is None or entry[1] not in checked or predicate(token):
                 found.append(token)
                 if len(found) >= k:
                     break
-        if dead:
-            self._drop_dead(dead)
-        return found
+        return found, dead
 
 
 _JoinEntry = tuple[int, float, int]
@@ -1080,14 +1198,32 @@ class _TokenStore:
         self._seq_of[id(token)] = seq
         if token.available_at == AVAILABLE_NOW:
             self._ready[seq] = token
-            for index in self._key_indexes.values():
-                index.add(seq, token)
         else:
             self._push_timed((token.available_at, seq))
             self._cooling_by_seq[seq] = token
             self._compact_timed()
-        for join_index in self._join_indexes.values():
-            join_index.add(seq, token)
+        self._index_new(seq, token)
+
+    def _index_new(self, seq: int, token: Token) -> None:
+        """Add a token `append` just stored to every key index (if ready) and every join index.
+
+        An interrupt partway (a `BaseException` that is not an `Exception`) disables the
+        interrupted index and every one not yet updated before it propagates, so no index is left
+        serving without the token.
+        """
+        indexes: list[_KeyIndex | _JoinIndex] = []
+        if seq in self._ready:
+            indexes.extend(self._key_indexes.values())
+        indexes.extend(self._join_indexes.values())
+        done = 0
+        try:
+            for index in indexes:
+                index.add(seq, token)
+                done += 1
+        except BaseException:
+            for index in indexes[done:]:
+                index.disable()
+            raise
 
     def __len__(self) -> int:
         return len(self._ready) + len(self._cooling_by_seq)
@@ -1347,8 +1483,9 @@ class _TokenStore:
     def remove_identity(self, tokens: Iterable[Token]) -> None:
         """Remove each of *tokens* by object identity. Callers must validate presence first.
 
-        The ready tokens' key entries go in one bulk removal afterwards (`_unkey_many`), even if
-        the loop stops partway, so each key index still holds exactly the ready tokens.
+        The ready tokens' key entries go afterwards, even if the loop stops partway, so each key
+        index still holds exactly the ready tokens: one token's through `_unkey`, which finds its
+        entry by bisection, and several in one bulk removal (`_unkey_many`).
         """
         gone: list[int] = []
         try:
@@ -1357,7 +1494,10 @@ class _TokenStore:
                 if seq is not None and self._drop_unkeyed(seq):
                     gone.append(seq)
         finally:
-            self._unkey_many(gone)
+            if len(gone) == 1:
+                self._unkey(gone[0])
+            elif gone:
+                self._unkey_many(gone)
 
     def drop_all(self) -> None:
         """Remove every stored token, keeping key-index registrations but not their entries."""
@@ -1767,7 +1907,11 @@ class Place:
             key_fn: The per-token sort key.
             accept: The arc's `filter`, or `None` to index every ready token. Applied once
                 per token at deposit: a token it rejects is never keyed or stored, so its key
-                cannot fail or be compared, and reads never walk past it.
+                cannot fail or be compared, and reads never walk past it. A rebinding of a
+                variable it reads rebuilds the index at the next read, and a token whose
+                payload holds a mutable object is indexed regardless and filtered at read, so
+                reads agree with a filter run live. Reads must then pass *accept* as their
+                predicate (see [`peek_by_key`][cpnx.Place.peek_by_key]).
         """
         with self._lock:
             self._store.register_key_index(index_id, key_fn, accept)
@@ -1792,8 +1936,8 @@ class Place:
         cooling tokens): this is specifically the state a keying failure leaves behind, which
         is reversible via [`rearm_key_index`][cpnx.Place.rearm_key_index] (issue #34). The
         engine reads it when reporting a selection fault, so the report mentions the lost
-        index only when one was actually lost — a raising `filter` never touches the index,
-        and an uncertified key never has one.
+        index only when one was actually lost: a raising key or `filter` disables it, since
+        both run at deposit, while an uncertified key or filter never has one.
         """
         with self._lock:
             index = self._store.key_index(index_id)
@@ -1810,9 +1954,11 @@ class Place:
 
         The engine registers each filtered arc's index with its `filter`
         ([`register_key_index`][cpnx.Place.register_key_index]), so the index holds only
-        accepted tokens and the read never meets a rejected one. Any other *predicate* is
-        applied during the read: a rejected token is skipped but stays indexed, and the read
-        continues past it, so a predicate never causes a short read.
+        accepted tokens and the read never meets a rejected one. Such an index answers only
+        for that filter: with any other *predicate*, or none, this returns ``None``, because
+        the tokens the filter rejected are not in it. On an index registered without a
+        filter, *predicate* is applied during the read: a rejected token is skipped but stays
+        indexed, and the read continues past it, so a predicate never causes a short read.
         """
         with self._lock:
             if count <= 0:

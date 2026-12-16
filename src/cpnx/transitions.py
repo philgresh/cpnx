@@ -287,8 +287,12 @@ class InputArc:
              them, wherever they sort: two incomparable keys among them (such as `(9, None)`
              and `(9, 2.0)`) stop the arc for as long as both wait, even with lower keys
              ahead of them. Use a comparable stand-in, such as `math.inf` for a missing value,
-             stored in the token, or a `filter` that rejects the odd one out. `None`
-             (default) means FIFO.
+             stored in the token, or a `filter` that rejects the odd one out. A NaN key
+             (`float("nan")`, which `json.loads` accepts as `NaN`) compares false with
+             everything, so it serves out of order and makes each removal of a NaN-keyed
+             token scan the whole index, under the place lock; store a comparable stand-in
+             instead. The key is computed once, at deposit: rebinding a variable it reads
+             does not re-sort tokens already waiting. `None` (default) means FIFO.
              **Make it closed-world (certified) or a deep place drains in O(N²)** — see the
              performance warning below.
         filter: Per-token eligibility predicate — a pure `Callable[[Token], bool]`. A token
@@ -297,7 +301,14 @@ class InputArc:
                 eligible. If annotated, the return type is checked to be `bool` at
                 construction (a non-`bool` annotation raises `TypeError`); unannotated
                 callables (including every lambda) are accepted unchecked. A filter that
-                raises makes the arc unsatisfiable rather than firing on a partial pool.
+                raises makes the arc unsatisfiable rather than firing on a partial pool:
+                on a keyed arc it stops the arc as soon as the token it raises on is
+                deposited, even with good tokens ahead of it, and reports once through
+                `on_error` until that token leaves. Unlike `key`, the filter's answer is
+                not fixed at deposit: a keyed arc's index notices when a variable the
+                filter reads is rebound, and re-runs the filter on every read for tokens
+                whose payload holds a mutable object (such as a job with a `cancelled`
+                flag), so such tokens cost what an unindexed filter would.
                 **Same performance warning as `key`** — an uncertified filter is quadratic
                 on a deep place, and (unlike `key`) a certified `key` cannot rescue it.
         join_key: Per-token join key — a pure `Callable[[Token], object]` returning a hashable

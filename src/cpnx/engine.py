@@ -2669,7 +2669,10 @@ class PetriNet:
           reassigned — `test_guard_with_resource_check`). The pre-0006 engine re-evaluated every
           guard on every scan, so such rebinding worked; caching would silently break it. Rather
           than probe exactly which callables are token-only, re-evaluate any of them each pass —
-          this costs the same as the old scan for guarded transitions and is never wrong. The
+          this costs the same as the old scan for guarded transitions and is never wrong. A
+          keyed arc's place index keeps that promise for its `filter` too: it notices a
+          rebinding, and re-runs the filter at read on tokens it cannot classify once (see
+          `places._KeyIndex`). Its `key` stays fixed at deposit, as `InputArc.key` documents. The
           incremental win still applies fully to guard/selection-free transitions (the common
           fan-out shape, and the `bench_transition_scan` workload).
         """
@@ -3749,7 +3752,10 @@ class PetriNet:
           timeout-bounded executor, and a `deposit()` cannot wait on that.
         - a `filter`, if present, must also be certified. The index applies it at deposit
           and holds only the tokens it accepts, so a rejected token is never keyed (its key
-          cannot fail or be compared with another) and a read never walks past it. Applying
+          cannot fail or be compared with another) and a read never walks past it. The index
+          still serves what a filter run at every read would: it rebuilds when a variable
+          the filter reads is rebound, and re-runs the filter at read on tokens whose payload
+          holds a mutable object (see `places._KeyIndex`). Applying
           an uncertified filter *after* a capped index read would be wrong anyway: the read
           could return `cap` tokens that the filter then rejects while eligible tokens sit
           deeper in the index, silently under-selecting.
@@ -5183,7 +5189,8 @@ class PetriNet:
         the index does not have. A broken key therefore reports exactly once, from one place —
         and since the index has already disabled itself by then, asking the place whether it
         did is how the report decides to carry the #34 caveat, rather than guessing from
-        certification (a `filter` fault never touches the index at all).
+        certification. A `filter` fault can disable the index too, since the index runs the
+        filter at deposit.
         """
         previous = self._selection_faulted.get(fault_id)
         if previous is not None and any(token.id in previous for token in pool):
@@ -5207,9 +5214,9 @@ class PetriNet:
         nothing failed.
 
         The key-index caveat is appended only when this arc's index *actually* disabled itself
-        (recorded at signal time). It is inapplicable to a `filter` fault, which never touches
-        the index, and to an uncertified key, for which no index is ever registered — the
-        majority of reports — so making it unconditional buried the real error under advice
+        (recorded at signal time), whether a raising key or a raising `filter` did it. It is
+        inapplicable to an uncertified key or filter, for which no index is ever registered —
+        the majority of reports — so making it unconditional buried the real error under advice
         about a mechanism that was not in play.
         """
         self._flush_selector_failures()
