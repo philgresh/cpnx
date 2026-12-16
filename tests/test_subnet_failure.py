@@ -1370,7 +1370,15 @@ def test_enclosing_failure_stops_new_work_two_levels_down():
 
 def test_logical_drive_stops_new_work_two_levels_down():
     """The same order on the logical clock: the front of house gives up on the kitchen's first
-    stage by its spin bound, and the kitchen must not go on to charge the card."""
+    stage by its spin bound, and the kitchen must not go on to charge the card.
+
+    The spin bound counts `time.sleep(0)` yields, so on a loaded machine 2,000 of them can run
+    out before the kitchen's worker has even started `prep`. The first attempt then fails
+    without ever holding `prep`, the retry holds it instead, and nothing aborts the retry:
+    `prep` fails after `_hold_until_aborted`'s timeout, and the retries charge the card twice.
+    That never tested the scenario above, so the front's first wait for its in-flight firing
+    starts counting spins only once `prep` is holding.
+    """
     charges: list[int] = []
     slow = threading.Event()
 
@@ -1404,11 +1412,16 @@ def test_logical_drive_stops_new_work_two_levels_down():
             )
         ],
     )
-    first_drive = itertools.count()
-    drive_front = front.drive_to_quiescence
-    front.drive_to_quiescence = lambda **limits: drive_front(
-        **{**limits, "max_spins": 2000 if next(first_drive) == 0 else 10_000_000}
-    )
+    first_wait = itertools.count()
+    await_front = front._await_inflight
+
+    def give_up_while_prep_holds(*, max_spins: int = 10_000_000) -> None:
+        if next(first_wait) == 0:
+            assert slow.wait(5.0), "the kitchen never started its first stage"
+            max_spins = 2000
+        await_front(max_spins=max_spins)
+
+    front._await_inflight = give_up_while_prep_holds
     parent = PetriNet(
         places=[Place("Queue"), Place("Served")],
         transitions=[
