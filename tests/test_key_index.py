@@ -1,10 +1,10 @@
 """Tests for the persistent per-arc key-index (issue #25, PR 2).
 
 A certified ``InputArc.key`` is served from a ``(key, seq)``-sorted index maintained on the
-place across firings (a min-heap until #93 §2 made it a sorted sequence with eager
-deletion), instead of re-sorting the whole available pool on every firing. The
-index is a **pure optimisation**: every read can decline, and the engine then computes the
-same answer the slow way. So the tests come in three groups:
+place across firings, with each entry deleted when its token leaves, instead of re-sorting
+the whole available pool on every firing. The index is a **pure optimisation**: every read
+can decline, and the engine then computes the same answer the slow way. So the tests come in
+three groups:
 
 - *equivalence* — the indexed path and the per-firing sort produce byte-identical
   consumption order, including under key ties and filters;
@@ -20,7 +20,7 @@ authority on order), but it means the equivalence tests are blind to ordering bu
 the index and only bite when the index returns the wrong *set* — a short read, or one
 omitting an eligible token. The maintenance tests are what actually pin index behaviour;
 mutation-testing the index fails them and none of the equivalence tests: making
-`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails many of them (#93 §2).
+`_TokenStore._unkey` a no-op, so removals stop deleting entries, fails many of them.
 Both groups are needed, for different reasons.
 """
 
@@ -290,12 +290,13 @@ class TestKeyIndexMaintenance:
 class TestKeyIndexStaysBounded:
     """Entries of tokens taken by other drains do not pile up (issue #93 §1).
 
-    Adapted from #94's `TestKeyIndexCompaction`. The min-heap deleted lazily, and a peek
-    dropped only the stale entries above the live ones it read, so a keyed place drained FIFO
-    (or by `retrieve_specific`, or another arc) kept every consumed token's entry forever:
-    200,000 entries over 100 live tokens after 200k steps. #94 compacted the heap to within
-    ``2 * len(ready) + _STALE_ENTRY_SLACK``; the sorted index deletes eagerly instead, so these
-    tests assert that ceiling and, more strictly, that the index is exactly the ready set.
+    A keyed place is often drained some other way too: FIFO `Place.retrieve`,
+    `retrieve_specific`, or another arc. Each of those must delete the token's index entry, or
+    the index grows for as long as the place is used: a lazily deleted index held 200,000
+    entries over 100 live tokens after 200k steps. These tests assert a constant-factor
+    ceiling, ``2 * len(ready) + _STALE_ENTRY_SLACK``, and, more strictly, that the index is
+    exactly the ready set at every step. They also cover incomparable keys, which the sorted
+    insert meets at deposit, and how the engine re-arms an index disabled that way.
     """
 
     LIVE = 100
@@ -303,14 +304,14 @@ class TestKeyIndexStaysBounded:
 
     @staticmethod
     def _bound(peak_live):
-        """#94's ceiling, ``2 * len(ready) + _STALE_ENTRY_SLACK``, at the place's peak size."""
+        """A constant-factor ceiling, ``2 * len(ready) + _STALE_ENTRY_SLACK``, at the place's peak size."""
         return 2 * peak_live + places_module._STALE_ENTRY_SLACK
 
     def _steady_drain(self, *, peek_every_step, drain="fifo", live=None):
         """Hold ``live`` tokens with random keys, consuming one per deposit.
 
         Returns the place, its index, the peak index size and how many deposits did not grow
-        the index by exactly one entry (a rebuild, under #94's compaction).
+        the index by exactly one entry, which would mean the deposit rebuilt it.
         """
         live = self.LIVE if live is None else live
         rng = random.Random(0)
@@ -350,7 +351,7 @@ class TestKeyIndexStaysBounded:
     @pytest.mark.parametrize("live", [100, 1], ids=["live=100", "live=1"])
     @pytest.mark.parametrize("drain", ["fifo", "specific"])
     def test_deposits_never_rebuild(self, drain, live):
-        """#94 bounded how often compaction rebuilt the heap; eager deletion never rebuilds."""
+        """A deposit adds exactly one entry: deleting entries as tokens leave needs no rebuild."""
         _, _, _, rebuilds = self._steady_drain(peek_every_step=False, drain=drain, live=live)
         assert rebuilds == 0
 
@@ -423,10 +424,8 @@ class TestKeyIndexStaysBounded:
         """Deposit ``(0, 0)``, ``(1, "x")`` and ``(1, 2)``, then 79 fillers, and remove all but two.
 
         The sorted insert of ``(1, 2)`` compares it with ``(1, "x")``, which raises, so the
-        index disables itself at that deposit. (#94's heap only met the pair when compaction
-        re-heapified them; a sorted insert meets them at once.) The root and the fillers then
-        leave, which also moves the deposit clock past the re-arm rate limit. Returns the
-        ``(1, "x")`` token.
+        index disables itself at that deposit. The root and the fillers then leave, which also
+        moves the deposit clock past the re-arm rate limit. Returns the ``(1, "x")`` token.
         """
         root, odd, even = (Token(payload={"k": k}) for k in ((0, 0), (1, "x"), (1, 2)))
         place.deposit(root)
@@ -489,11 +488,11 @@ class TestKeyIndexStaysBounded:
         assert [t.payload["k"] for t in place.peek_by_key(1, 1)] == [(0, 0.0)]
 
     def test_a_keyed_read_never_compares_keys(self):
-        """#94's heap could fail while restoring popped entries; a read here compares nothing.
+        """A keyed read walks the entries without comparing any, so it cannot fail on a key.
 
-        NaN compares false both ways, so ``(nan, None)`` and ``(nan, 2)`` never meet on their
-        second elements on the way in, and only the heap's push-back compared them. Here a read
-        walks the entries without comparing any, so it serves.
+        NaN compares false both ways, so ``(nan, None)`` and ``(nan, 2)`` are inserted without
+        their second elements ever meeting. A read that compared entries could meet them there
+        and raise; this one serves all four tokens.
         """
         nan = float("nan")
         place = Place("q")
@@ -516,9 +515,9 @@ class TestKeyIndexStaysBounded:
         ``(1, 2.0)`` and drains it, which disables the index again at deposit, and the next
         keyed read must decline rather than raise out of the engine. Then the round deposits
         100 ``(0, i)`` tokens, enough to pass the 64-deposit re-arm rate limit, so a rebuild
-        without ``(1, 2.0)`` succeeds and the engine re-arms the index. (#94's version
-        deposited ``(1, 2.0)`` among the fillers; there the heap's pushes never compared the
-        pair, but a sorted insert meets it at once, so a rebuild in that round always fails.)
+        without ``(1, 2.0)`` succeeds and the engine re-arms the index. The two kinds of
+        deposit are separate drives because a rebuild while ``(1, 2.0)`` is still in the place
+        meets the pair and fails.
         """
         net = PetriNet(max_workers=1, seed=1)
         net.add_place(Place("in"))
@@ -830,7 +829,7 @@ class TestTokenArgCertification:
 
 
 class TestSortedKeyIndex:
-    """The sorted, eagerly deleted index (#93 §2).
+    """The sorted, eagerly deleted index (issue #93 §2).
 
     The index holds exactly one entry per ready token, in ``(key, seq)`` order, and a read walks
     it without changing it. `_SORTED_LOAD` is shrunk in most of these tests so that a handful of
@@ -1052,7 +1051,7 @@ class TestSortedKeyIndexReviewFixes:
     """Regressions from the first review of #95."""
 
     def test_a_key_defining_only_lt_orders_as_sorted_does(self):
-        """Every comparison must be ``<``, as `sorted` and the old heap used, never ``>``."""
+        """Every comparison must be ``<``, as in `heapq`, `bisect` and `sorted`, never ``>``."""
         place = Place("q")
         place.register_key_index(1, lambda t: t.payload["p"])
         first = Token(payload={"p": Desc("m")})

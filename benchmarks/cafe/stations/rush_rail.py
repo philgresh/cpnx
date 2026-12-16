@@ -12,15 +12,13 @@ Cafe role:
 Demonstrates:
     **A keyed place that is also drained some other way, for a long time.** The rail's
     certified [`InputArc.key`][cpnx.InputArc] is served from the place's persistent
-    `(key, seq)` index. Until [#93](https://github.com/philgresh/cpnx/issues/93) that was a
-    min-heap that deleted lazily: a consumed ticket's entry was dropped only when it reached
-    the top of the heap during a keyed read. The runner takes tickets in FIFO order, so many
-    of the entries it left behind sat deep in the heap, below anything the barista's reads
-    reached, and the heap grew for as long as the rush lasted: with the rail at 100 tickets,
-    about 40% of the runner's tickets stayed behind as a stale entry holding its key object
-    (32,095 after 160,000 orders). #93 §1 compacted the heap whenever it held more than
-    `2 * live + 64` entries; #93 §2 replaced it with a sorted index that deletes each entry
-    when its ticket leaves, however it leaves.
+    `(key, seq)` index, and the place deletes a ticket's entry when the ticket leaves, however
+    it leaves. The runner takes tickets in FIFO order, never through the index, so this is
+    the station that shows whether that holds: the index must stay at the rail's depth for
+    the whole rush. An index that deleted lazily, dropping an entry only when a keyed read
+    reached it, would keep a stale entry, and its key object, for about 40% of the runner's
+    tickets: 32,095 of them after 160,000 orders with the rail at 100 tickets
+    ([#93](https://github.com/philgresh/cpnx/issues/93)).
 
     Every other keyed station in the fixture stocks its queue once and drains it, so its
     index only ever shrinks and this cost path never shows. This station needs arrivals that
@@ -28,7 +26,7 @@ Demonstrates:
     logical clock lets in one per tick, and the bell is what holds the rail at a steady depth.
 
     With `runner=False` only the triage barista answers the bell. Every ticket then leaves
-    through the keyed arc, so even the old heap left nothing stale. That is the control arm.
+    through the keyed arc. That is the control arm.
 
     Like every station, nothing here deposits: the benchmark stocks the rail and the door.
 """

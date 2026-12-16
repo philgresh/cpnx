@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live tokens after 200,000 steps, and still 183,111 with a keyed peek on every step. The key
   index now deletes a token's entry whenever a ready token leaves the place, however it
   leaves, so it always holds exactly the place's ready tokens (see the sorted key index under
-  **Changed**; this replaces the heap compaction #94 first shipped for it). The engine now
+  **Changed**). The engine now
   re-arms an index it finds disabled even when no selection fault reported it. The timed
   heaps had the same leak in a place that always holds some timed token and loses them through
   `retrieve_specific` (100,000 entries over 100 live tokens after 100,000 steps); a timed
@@ -53,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waiting without a deadline. A keyed read now compares no keys at all, and the sorted insert
   meets such a pair at deposit, where the index disables itself instead of raising; the arc
   falls back to its per-firing sort, which the filter keeps clear of that token. Over 150
-  random streams of that shape, 32 raised before #94 and none do now.
+  random streams of that shape, 32 raised in 0.8.0 and none do now.
 
 ## [0.8.0] — 2026-11-13
 

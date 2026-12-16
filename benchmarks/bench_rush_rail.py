@@ -1,13 +1,12 @@
 """Macro benchmark: a keyed cafe queue drained two ways at a steady depth (#93 §1).
 
-A certified `InputArc.key` is served from a `(key, seq)` index on the place. Until #93 it was
-a min-heap that deleted lazily: an entry went stale when its token left, and was dropped only
-when it reached the top during a keyed read. When the same place was also drained FIFO, the
-stale entries sat deep in the heap, below anything the keyed reads reached, so it grew for as
-long as the run lasted. In this workload about 40% of the FIFO consumer's tickets left a stale
-entry behind, each keeping its key object alive. #93 §1 (#94) compacted the heap whenever it
-held more than `2 * live + 64` entries. #93 §2 (#95) replaced it with a sorted index that
-deletes each entry when its token leaves, so the index holds exactly the rail's tickets.
+A certified `InputArc.key` is served from a `(key, seq)` index on the place. The place deletes
+a token's entry whenever the token leaves, however it leaves, so the index should hold exactly
+the place's ready tokens. This benchmark checks that on a place that is also drained some
+other way, for a long time: here a FIFO consumer takes about half the tickets. An index that
+deleted lazily, dropping an entry only when a keyed read reached it, would keep a stale entry,
+and its key object, for about 40% of that consumer's tickets, and grow for as long as the run
+lasted.
 
 The workload is the 🏃 rush rail (`build_cafe(rush_rail=True)`, see
 `cafe/stations/rush_rail.py`). The rail opens with `DEPTH` tickets, and then `N` customers
@@ -15,27 +14,27 @@ arrive one per logical tick. Each arrival rings a bell that exactly one person a
 rail stays at `DEPTH` for the whole run. Two arms:
 
 - `runner`: the keyed triage barista and a FIFO expo runner share the rail, about half each.
-  This is the shape the fix is for.
-- `triage-only`: the triage barista alone. Every ticket leaves through the keyed read, so
-  even the old heap left nothing stale. This is the control.
+  This is the shape that leaves stale entries if any removal path skips the index.
+- `triage-only`: the triage barista alone. Every ticket leaves through the keyed read. This
+  is the control.
 
 Columns:
 
 - `µs/order`: engine CPU per order, driven on the logical clock with inline actions
   (`PetriNet.drive_to_quiescence(inline_actions=True)`).
-- `index`: entries in the rail's key index after the run, whichever structure backs it (the
-  heap's list, or the sorted index's entries). The rail holds `DEPTH` tickets, so anything
-  above that is stale.
+- `index`: entries in the rail's key index after the run. The rail holds `DEPTH` tickets, so
+  anything above that is stale.
 - `index KiB`: approximate memory held by those entries: each `(key, seq)` tuple, its key
   tuple and the key's `created_at` float. A stale entry is often the only thing keeping its
   key alive, so this memory is not shared with anything else. The table leaves out the
   containers' own pointer arrays.
 
-What to read: with no fix, `index` grows linearly with `N` in the `runner` arm. With #94's
-compaction it stays within `2 * DEPTH + 64`, and with the sorted index it is exactly `DEPTH`
-in both arms. The `µs/order` column barely moves either way: index upkeep is small next to
-the rest of a firing, so the win is memory and not speed. To compare against another
-checkout, run this script against that checkout's `src/` (see `CPNX_SRC` below).
+What to read: `index` must equal `DEPTH` in both arms, whatever `N` is. If it grows with `N`
+in the `runner` arm, some removal path leaves entries behind. The `µs/order` column should
+match between the arms: index upkeep is small next to the rest of a firing. To compare
+against another checkout, run this script against that checkout's `src/` (see `CPNX_SRC`
+below). It reads the index's entries from either a heap (`_heap`, as in 0.8.0) or a sorted
+index (`_entries`), so it works against older releases too.
 
     python benchmarks/bench_rush_rail.py
     python benchmarks/bench_rush_rail.py 10000 40000   # choose the arrival counts
@@ -82,7 +81,7 @@ def _payload(i: int) -> dict:
 
 
 def _index_entries(index) -> list:
-    """The index's ``(key, seq)`` entries: the min-heap's list before #93 §2, the sorted index's after."""
+    """The index's ``(key, seq)`` entries, from a sorted index (`_entries`) or a 0.8.0 heap (`_heap`)."""
     heap = getattr(index, "_heap", None)
     return list(heap) if heap is not None else list(index._entries)
 
