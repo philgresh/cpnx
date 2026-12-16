@@ -4,14 +4,16 @@ A certified ``key`` is served from `places._KeyIndex`, a per-place structure ove
 tokens in ``(key, seq)`` order. Two workloads stress it from opposite ends:
 
 - **filter** -- a deep drain through a keyed arc with a selective ``filter``. The place holds
-  ``R`` tokens the filter rejects, all with keys *below* every token it accepts, so each read
-  walks past all ``R`` of them before it finds one to take. ``N`` accepted tokens are drained
-  one firing at a time with ``drive_to_quiescence``; the rejected ones stay put. The column is
-  µs per firing. ``probe`` is the same read on its own: one `Place.peek_by_key` past ``R``
-  rejects, µs per call.
+  ``R`` tokens the filter rejects, all with keys *below* every token it accepts: an index that
+  held them would walk past all ``R`` on every read. ``N`` accepted tokens are drained one
+  firing at a time with ``drive_to_quiescence``; the rejected ones stay put. The column is µs
+  per firing. ``probe`` is the same read on its own: one `Place.peek_by_key` with ``R``
+  rejected tokens in the place, µs per call. The index holds only the tokens the filter
+  accepts, so neither column should grow with ``R``.
 - **deposit** -- a keyed place with no filter, best of three runs. ``fill`` deposits ``N``
-  tokens with random keys into an empty place (µs per deposit). ``fifo`` holds a steady state of ``D`` tokens: each
-  step deposits one token and FIFO-retrieves one, so every consumed token leaves the place
+  tokens with random keys into an empty place (µs per deposit). ``fifo`` holds a steady state
+  of ``D`` tokens: each step deposits one token and FIFO-retrieves one, so every consumed
+  token leaves the place
   without passing through the key index (µs per deposit+retrieve, and the index's size at the
   end).
 
@@ -88,7 +90,7 @@ def _drain_us_per_firing(rejects: int) -> float:
 
 def _probe_us(rejects: int) -> float:
     place = Place("in")
-    place.register_key_index(1, by_priority)
+    place.register_key_index(1, by_priority, accepted)  # as the engine registers a filtered arc
     for i in range(rejects):
         place.deposit(Token(payload={"p": i, "skip": True}))
     place.deposit(Token(payload={"p": rejects}))

@@ -525,57 +525,45 @@ class TestKeyIndexStaysBounded:
         """A key of ``(priority, deadline)`` and a filter of ``deadline is not None``: a token with
         no deadline waits forever, and its key cannot be compared with some of the others.
 
-        Depositing ``(1, 2.0)`` next to it disables the index, and the fallback sort, which
-        never sees the filtered token, serves everything else. Each round then deposits one
-        ``(1, 2.0)`` and drains it, which disables the index again at deposit, and the next
-        keyed read must decline rather than raise out of the engine. Then the round deposits
-        100 ``(0, i)`` tokens, enough to pass the 64-deposit re-arm rate limit, so a rebuild
-        without ``(1, 2.0)`` succeeds and the engine re-arms the index. The two kinds of
-        deposit are separate drives because a rebuild while ``(1, 2.0)`` is still in the place
-        meets the pair and fails.
+        The index holds only the tokens the filter accepts, so the token with no deadline is
+        never keyed and never meets ``(1, 2.0)``. The index stays serving through every
+        round, every read is answered from it, and nothing is reported.
         """
         net = PetriNet(max_workers=1, seed=1)
         net.add_place(Place("in"))
         net.add_place(Place("out"))
+        errors: list[Exception] = []
+        net.on_error = lambda name, exc, tok: errors.append(exc)
         arc = InputArc("in", key=payload_key, filter=has_deadline)
         net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
         place = net.places["in"]
         net._ensure_key_index(arc, place)
 
-        events: list[tuple[str, bool]] = []
-        real_rearm, real_peek = place.rearm_key_index, place.peek_by_key
-
-        def spy_rearm(index_id):
-            armed = real_rearm(index_id)
-            events.append(("rearm", armed))
-            return armed
+        declined: list[bool] = []
+        real_peek = place.peek_by_key
 
         def spy_peek(index_id, k, predicate=None):
             result = real_peek(index_id, k, predicate)
-            events.append(("declined", result is None and place.key_index_disabled(index_id)))
+            declined.append(result is None)
             return result
 
-        place.rearm_key_index = spy_rearm
         place.peek_by_key = spy_peek
 
         waiting = self._stock_keys_with_a_none(place)
+        index = place._store.key_index(id(arc))
+        assert not index.disabled
         net.drive_to_quiescence(inline_actions=True)
         assert len(net.places["out"]) == 2
 
         for _ in range(4):
-            place.deposit(Token(payload={"k": (1, 2.0)}))
-            net.drive_to_quiescence(inline_actions=True)
             for i in range(100):
-                place.deposit(Token(payload={"k": (0, float(i))}))
+                place.deposit(Token(payload={"k": (1, 2.0) if i == 50 else (0, float(i))}))
             net.drive_to_quiescence(inline_actions=True)
         assert net.places["in"].peek(len(place)) == [waiting]
-        assert len(net.places["out"]) == 406
-
-        rearmed = [n for n, event in enumerate(events) if event == ("rearm", True)]
-        assert rearmed, "no re-arm succeeded, so the re-armed read was never exercised"
-        assert all(("declined", True) in events[n + 1 :] for n in rearmed[:-1]), (
-            "after each successful re-arm but the last, a later deposit disables the index and a keyed read declines"
-        )
+        assert len(net.places["out"]) == 402
+        assert declined and not any(declined), "every keyed read is served from the index"
+        assert not index.disabled
+        assert errors == []
 
     def test_engine_rearms_an_index_disabled_at_deposit(self):
         """No selection fault reports this disable, so the engine must notice it on the keyed read.
@@ -764,14 +752,13 @@ class TestKeyIndexRearm:
         assert served is not None
         assert served == [b]
 
-    def test_engine_does_not_rebuild_while_a_filtered_bad_token_stays(self, monkeypatch):
-        """End to end: a bad token the filter hides keeps the index off without rebuilds.
+    def test_a_bad_token_the_filter_hides_never_disables_the_index(self, monkeypatch):
+        """End to end: the index holds only the tokens the arc's filter accepts.
 
-        `hidden` disables the index at deposit but never reaches selection. `visible` makes
-        selection fail, so the engine tracks the arc, and once it is removed every success
-        asks the place to re-arm. Without the gate each of those, once per
-        `_KEY_INDEX_REARM_MIN_DEPOSITS` deposits, re-keyed the whole ready set and failed on
-        `hidden` again, for as long as it stayed.
+        `hidden` would make `priority_key` raise, but the filter rejects it, so it is never
+        keyed and cannot disable the index, however long it stays. `visible` passes the
+        filter and its key raises, which disables the index and is reported. Once `visible`
+        is removed, one rebuild re-arms the index, and every later read is served from it.
         """
         monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 2)
         net = PetriNet(max_workers=1)
@@ -782,37 +769,35 @@ class TestKeyIndexRearm:
         arc = InputArc("in", key=priority_key, filter=not_hidden)
         net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
         place = net.places["in"]
+        assert net._ensure_key_index(arc, place) is True
         hidden = Token(payload={"hidden": True})  # filtered out, so it stays for good
-        visible = Token(payload={})  # passes the filter; priority_key raises on it
         net.deposit("in", hidden)
+        index = place._store.key_index(id(arc))
+        assert not index.disabled and len(index) == 0, "a rejected token is neither keyed nor indexed"
+
+        visible = Token(payload={})  # passes the filter; priority_key raises on it
         net.deposit("in", visible)
-        net.drive_to_quiescence()  # registers the index (disabled by `hidden`); `visible` faults
+        assert index.disabled and index._bad_seq == place._store._seq_of[id(visible)]
+        net.drive_to_quiescence()
         assert errors, "the selection fault must be reported"
-        assert place.key_index_disabled(id(arc)) is True
         place.retrieve_specific([visible])
 
-        keyed: list[Token] = []
         builds: list[int] = []
-        real_add = places_module._KeyIndex.add
         real_build = places_module._KeyIndex.build
-
-        def counting_add(self, seq, token):
-            keyed.append(token)
-            return real_add(self, seq, token)
 
         def counting_build(self, ready):
             builds.append(len(ready))
             return real_build(self, ready)
 
-        monkeypatch.setattr(places_module._KeyIndex, "add", counting_add)
         monkeypatch.setattr(places_module._KeyIndex, "build", counting_build)
         for p in range(20):
             net.deposit("in", Token(payload={"p": p}))
             net.drive_to_quiescence()
         assert len(net.places["out"]) == 20
-        assert place.key_index_disabled(id(arc)) is True
-        assert len(keyed) == 20, "each deposit offers its token once"
-        assert builds == [], "no rebuild re-keys the place while `hidden` stays"
+        assert not index.disabled
+        assert len(builds) == 1, "one rebuild re-arms the index; `hidden` never fails it"
+        assert place.peek(len(place)) == [hidden]
+        assert len(index) == 0
 
 
 class TestTokenArgCertification:
@@ -1538,8 +1523,8 @@ class TestIncomparablePairBehindLowerKeys:
     pair sorts, so the index disables itself. The fallback sort then meets the same pair, so
     an unfiltered keyed arc is unsatisfiable while both wait, even with lower keys ahead of
     them; the selection fault is reported once through ``on_error``. A filter that rejects
-    one of the pair keeps the arc firing, through the full per-firing sort. A comparable
-    stand-in (``math.inf`` for "no deadline") keeps the index serving.
+    one of the pair keeps it out of the index, so the index keeps serving. So does a
+    comparable stand-in (``math.inf`` for "no deadline").
     """
 
     @staticmethod
@@ -1568,19 +1553,21 @@ class TestIncomparablePairBehindLowerKeys:
         assert len(place) == 52
         assert len(errors) == 1
 
-    def test_a_filter_that_rejects_one_of_the_pair_keeps_the_arc_firing(self):
+    def test_a_filter_that_rejects_one_of_the_pair_keeps_the_index_serving(self):
+        """The rejected `(9, None)` is never keyed, so it never meets `(9, 2.0)`."""
         net, arc, place, errors = self._net(has_deadline)
         for i in range(50):
             place.deposit(Token(payload={"k": (1, float(i))}))
         waiting = Token(payload={"k": (9, None)})
         place.deposit(waiting)
         place.deposit(Token(payload={"k": (9, 2.0)}))
-        assert place.key_index_disabled(id(arc)), "served by the full per-firing sort instead"
+        assert not place.key_index_disabled(id(arc))
 
         net.drive_to_quiescence(inline_actions=True)
         assert len(net.places["out"]) == 51
         assert place.peek(len(place)) == [waiting]
         assert errors == []
+        assert not place.key_index_disabled(id(arc))
 
     def test_a_comparable_stand_in_keeps_the_index_serving(self):
         net, arc, place, errors = self._net()
@@ -1734,3 +1721,118 @@ class TestInterruptsLeaveTheIndexSafe:
         assert not index.disabled
         assert len(index) == len(store._ready) == 41
         assert set(index._entry_of) == set(store._ready)
+
+
+def odd_priority(token: Token) -> bool:
+    """Certified per-token eligibility: odd priorities only."""
+    return token.payload["p"] % 2 == 1
+
+
+class TestIndexHoldsOnlyAcceptedTokens:
+    """An arc's index holds only the ready tokens its `filter` accepts, decided once at deposit."""
+
+    @staticmethod
+    def _counting(fn):
+        calls = 0
+
+        def counted(token):
+            nonlocal calls
+            calls += 1
+            return fn(token)
+
+        return counted, lambda: calls
+
+    def test_rejected_tokens_are_not_indexed_and_reads_never_refilter(self):
+        place = Place("q")
+        accept, calls = self._counting(even_filter)
+        place.register_key_index(1, priority_key, accept)
+        for p in (5, 2, 9, 4, 0, 7, 6):
+            place.deposit(Token(payload={"p": p}))
+        index = place._store.key_index(1)
+        assert sorted(key for key, _ in index._entries) == [0, 2, 4, 6]
+        assert len(index) == len(index._entry_of) == 4
+        assert calls() == 7, "the filter runs once per deposit"
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, accept)] == [0, 2, 4, 6]
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10)] == [0, 2, 4, 6]
+        assert calls() == 7, "reads walk only accepted entries and never call the filter"
+
+    def test_a_key_that_raises_only_on_rejected_tokens_leaves_the_index_serving(self):
+        """A rejected token is never keyed, so a key that cannot handle it never fails."""
+        place = Place("q")
+        place.register_key_index(1, priority_key, not_hidden)
+        place.deposit(Token(payload={"hidden": True}))  # priority_key would raise KeyError
+        for p in (3, 1, 2):
+            place.deposit(Token(payload={"p": p}))
+        assert not place.key_index_disabled(1)
+        assert [t.payload["p"] for t in place.peek_by_key(1, 5)] == [1, 2, 3]
+
+    def test_a_raising_filter_disables_the_index_and_is_reported(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        net.add_place(Place("out"))
+        errors: list[Exception] = []
+        net.on_error = lambda name, exc, tok: errors.append(exc)
+        arc = InputArc("in", key=priority_key, filter=even_filter)
+        net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
+        place = net.places["in"]
+        assert net._ensure_key_index(arc, place) is True
+        bad = Token(payload={})  # even_filter raises KeyError on it
+        net.deposit("in", bad)
+        index = place._store.key_index(id(arc))
+        assert index.disabled and index._bad_seq == place._store._seq_of[id(bad)]
+        net.deposit("in", Token(payload={"p": 2}))
+        net.drive_to_quiescence(inline_actions=True)
+        assert errors, "the fallback meets the raising filter and reports it"
+        assert len(net.places["out"]) == 0
+
+        place.retrieve_specific([bad])
+        net.drive_to_quiescence(inline_actions=True)
+        assert len(net.places["out"]) == 1
+        net.deposit("in", Token(payload={"p": 4}))
+        net.drive_to_quiescence(inline_actions=True)
+        assert not index.disabled, "the index re-arms once the bad token is gone"
+        assert len(net.places["out"]) == 2
+
+    def test_reassigning_the_arc_filter_rebuilds_the_index(self):
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        arc = InputArc("in", key=priority_key, filter=even_filter)
+        net.add_transition(Transition("t", inputs=[arc], outputs=[], action=lambda toks: toks))
+        place = net.places["in"]
+        for p in range(6):
+            net.deposit("in", Token(payload={"p": p}))
+        net._ensure_key_index(arc, place)
+        assert [t.payload["p"] for t in place.peek_by_key(id(arc), 6)] == [0, 2, 4]
+
+        arc.filter = odd_priority
+        net._ensure_key_index(arc, place)
+        assert [t.payload["p"] for t in place.peek_by_key(id(arc), 6)] == [1, 3, 5]
+
+        arc.filter = None
+        net._ensure_key_index(arc, place)
+        assert [t.payload["p"] for t in place.peek_by_key(id(arc), 6)] == [0, 1, 2, 3, 4, 5]
+
+    @pytest.mark.parametrize(
+        "remove",
+        [
+            pytest.param(lambda place, tokens: place.retrieve(7), id="retrieve"),
+            pytest.param(lambda place, tokens: place.retrieve_specific(tokens[2:15]), id="retrieve_specific"),
+            pytest.param(lambda place, tokens: place.retrieve_all(), id="retrieve_all"),
+            pytest.param(lambda place, tokens: place._store.drop(place._store._seq_of[id(tokens[3])]), id="drop"),
+        ],
+    )
+    def test_every_removal_path_keeps_exactly_the_accepted_ready_tokens(self, remove, monkeypatch):
+        monkeypatch.setattr(places_module, "_SORTED_LOAD", 2)
+        place = Place("q")
+        place.register_key_index(1, priority_key, even_filter)
+        tokens = [Token(payload={"p": (i * 7) % 20}) for i in range(20)]
+        for token in tokens:
+            place.deposit(token)
+        remove(place, tokens)
+        store = place._store
+        index = store.key_index(1)
+        accepted = {seq for seq, token in store._ready.items() if even_filter(token)}
+        assert set(index._entry_of) == accepted == {seq for _, seq in index._entries}
+        expected = sorted((t for s, t in store._ready.items() if s in accepted), key=priority_key)
+        assert place.peek_by_key(1, 20) == expected

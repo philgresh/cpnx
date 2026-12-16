@@ -282,13 +282,13 @@ class InputArc:
              ties broken by insertion order so the selection is deterministic. For
              descending order, negate the key. The key must return values totally ordered
              *with each other*; if it raises, or the ordering is undefined, the arc yields
-             no tokens and the transition is not enabled. That holds for every ready token
-             in the place, **including tokens the `filter` rejects**: the place's key index
-             orders all of them as they are deposited, so two incomparable keys (such as
-             `(9, None)` and `(9, 2.0)`) stop an unfiltered arc, and move a filtered one to a
-             full sort of the place on every firing, which is quadratic over a drain and not
-             reported. Use a comparable stand-in, such as `math.inf` for a missing value,
-             stored in the token. `None` (default) means FIFO.
+             no tokens and the transition is not enabled. Only tokens the `filter` accepts
+             are ever keyed, so the key need only handle those, but it must order all of
+             them, wherever they sort: two incomparable keys among them (such as `(9, None)`
+             and `(9, 2.0)`) stop the arc for as long as both wait, even with lower keys
+             ahead of them. Use a comparable stand-in, such as `math.inf` for a missing value,
+             stored in the token, or a `filter` that rejects the odd one out. `None`
+             (default) means FIFO.
              **Make it closed-world (certified) or a deep place drains in O(N²)** — see the
              performance warning below.
         filter: Per-token eligibility predicate — a pure `Callable[[Token], bool]`. A token

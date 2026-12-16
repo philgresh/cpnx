@@ -2067,10 +2067,10 @@ class PetriNet:
         #: lock-holding enabling pass; drained and dispatched (de-duplicated) after the lock
         #: is released. A `set` so repeated exhaustions in one pass collapse to one callback.
         self._pending_exhaustions: set[str] = set()
-        #: ``id(InputArc)`` -> the ``key`` last registered as a place key-index for it.
+        #: ``id(InputArc)`` -> the ``(key, filter)`` last registered as a place key-index for it.
         #: Lets `_ensure_key_index` skip re-registering on the hot path, while still
-        #: rebuilding when an arc's ``key`` is reassigned after construction.
-        self._key_index_arcs: dict[int, Callable[[Token], object]] = {}
+        #: rebuilding when an arc's ``key`` or ``filter`` is reassigned after construction.
+        self._key_index_arcs: dict[int, tuple[Callable[[Token], object], Callable[[Token], bool] | None]] = {}
         #: Transition name -> ``{input position: (arc, place, join_key, index_id, depth)}`` for
         #: each join arc read through a place join index (see `_ensure_join_index`). Positions
         #: reading one place with one `join_key` share an index id; two transitions never do, so
@@ -3715,8 +3715,9 @@ class PetriNet:
 
         When the read declines because the index disabled itself, the arc is recorded in
         `_key_index_disabled_arcs` even with no selection fault to report it. A sorted insert
-        or a rebuild can meet incomparable keys whose token has since left or is filtered
-        out, and then the fallback sort succeeds. Recording the arc makes that success re-arm the
+        or a rebuild can meet incomparable keys whose token has since left, and then the
+        fallback sort succeeds. The index holds only the tokens `arc.filter` accepts, so the
+        filter passed here is already applied and the read skips it. Recording the arc makes that success re-arm the
         index (`_maybe_rearm_key_index`) rather than leave the arc on the full-pool sort for good.
         """
         ordered = place.peek_by_key(id(arc), cap, arc.filter)
@@ -3746,24 +3747,26 @@ class PetriNet:
 
         - the `key` must be **certified**. An uncertified key belongs on the
           timeout-bounded executor, and a `deposit()` cannot wait on that.
-        - a `filter`, if present, must also be certified — and not merely for dispatch
-          reasons. Applying an uncertified filter *after* a capped index read would be
-          wrong: the read could return `cap` tokens that the filter then rejects while
-          eligible tokens sit deeper in the index, silently under-selecting. Either the
-          filter runs at pop (so the scan continues past rejects) or the index is not used.
+        - a `filter`, if present, must also be certified. The index applies it at deposit
+          and holds only the tokens it accepts, so a rejected token is never keyed (its key
+          cannot fail or be compared with another) and a read never walks past it. Applying
+          an uncertified filter *after* a capped index read would be wrong anyway: the read
+          could return `cap` tokens that the filter then rejects while eligible tokens sit
+          deeper in the index, silently under-selecting.
 
         Registration is lazy rather than done in `add_transition`, since a transition may be
         registered before its places are. Re-registration is a dict-lookup no-op unless
-        `arc.key` has been reassigned since, in which case the index is rebuilt — so
-        post-construction reassignment cannot leave a stale ordering being served.
+        `arc.key` or `arc.filter` has been reassigned since, in which case the index is
+        rebuilt — so post-construction reassignment cannot leave a stale index being served.
         """
         if arc.key is None or not arc._key_inline_safe:  # type: ignore[attr-defined]
             return False
         if arc.filter is not None and not arc._filter_inline_safe:  # type: ignore[attr-defined]
             return False
-        if self._key_index_arcs.get(id(arc)) is not arc.key:
-            place.register_key_index(id(arc), arc.key)
-            self._key_index_arcs[id(arc)] = arc.key
+        registered = self._key_index_arcs.get(id(arc))
+        if registered is None or registered[0] is not arc.key or registered[1] is not arc.filter:
+            place.register_key_index(id(arc), arc.key, arc.filter)
+            self._key_index_arcs[id(arc)] = (arc.key, arc.filter)
             self._key_index_disabled_arcs.discard(id(arc))
         return True
 

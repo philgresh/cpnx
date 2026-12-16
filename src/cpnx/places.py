@@ -244,6 +244,11 @@ def _is_bloated(entries: int, live: int) -> bool:
 class _KeyIndex:
     """A persistent ``(key, seq)`` sorted sequence over one [`_TokenStore`][]'s ready tokens.
 
+    **Accepted tokens only.** `accept` is the registering arc's `filter`, or ``None``. It runs
+    once per token at deposit, and a token it rejects is never keyed or stored: its key cannot
+    fail or meet another key, and reads never walk past it. Below, "the ready tokens" means
+    the ready tokens `accept` takes.
+
     Each ready token's key is computed exactly once, at deposit (not re-derived per firing),
     and its entry is deleted **eagerly** when it leaves the ready set, so the index always
     holds exactly the ready tokens. `_entry_of` maps each seq to its entry. Reads walk the
@@ -271,8 +276,8 @@ class _KeyIndex:
     PR 1's stable ascending sort produced, which is what lets the index be a pure
     optimisation rather than a semantic change.
 
-    **Self-disabling.** Any failure to key or order a token (`key_fn` raises; two keys are
-    mutually incomparable, which surfaces from the sorted insert) disables the index
+    **Self-disabling.** Any failure to key or order a token (`accept` or `key_fn` raises; two
+    keys are mutually incomparable, which surfaces from the sorted insert) disables the index
     until it is re-armed (`rearm`). The engine then falls back to the per-firing
     filter+sort, which reproduces the documented behaviour for those cases — including
     making the arc unsatisfiable — until the engine re-arms the index once selection
@@ -280,17 +285,18 @@ class _KeyIndex:
     into an exception, and must not be able to corrupt the ordering of a partially-built
     index, so the entries are dropped outright.
 
-    When `key_fn` raised, `_bad_seq` remembers that token, and `rearm` tries no rebuild
-    while it is still ready, since the rebuild would only re-key the whole ready set and
-    fail on it again (the same gate as `_JoinIndex`). An incomparable key records nothing:
+    When `accept` or `key_fn` raised, `_bad_seq` remembers that token, and `rearm` tries no
+    rebuild while it is still ready, since the rebuild would only re-key the whole ready set
+    and fail on it again (the same gate as `_JoinIndex`). An incomparable key records nothing:
     which of the two tokens is at fault depends on insertion order, so that case keeps only
     the rate limit.
     """
 
-    __slots__ = ("key_fn", "_entries", "_entry_of", "disabled", "_last_build", "_bad_seq")
+    __slots__ = ("key_fn", "accept", "_entries", "_entry_of", "disabled", "_last_build", "_bad_seq")
 
-    def __init__(self, key_fn: Callable[[Token], object]) -> None:
+    def __init__(self, key_fn: Callable[[Token], object], accept: Callable[[Token], bool] | None = None) -> None:
         self.key_fn = key_fn
+        self.accept = accept
         self._entries = _SortedEntries()
         self._entry_of: dict[int, _KeyEntry] = {}
         self.disabled = False
@@ -306,12 +312,26 @@ class _KeyIndex:
         self._entry_of = {}
         self._bad_seq = None
 
+    def _entry_for(self, seq: int, token: Token) -> "_KeyEntry | None":
+        """*token*'s entry, or ``None`` if `accept` rejects it, which keeps it out of the index.
+
+        A rejected token is never keyed, so its key cannot fail or meet another. Raises
+        whatever `accept` or `key_fn` raises.
+        """
+        if self.accept is not None and not self.accept(token):
+            return None
+        return (self.key_fn(token), seq)
+
     def add(self, seq: int, token: Token) -> bool:
-        """Index *token* under *seq*. Returns ``False`` (and disables) if it cannot be keyed."""
+        """Index *token* under *seq*, unless `accept` rejects it.
+
+        Returns ``False`` (and disables) if `accept` or `key_fn` raises, or the key cannot be
+        ordered against the others.
+        """
         if self.disabled:
             return False
         try:
-            entry = (self.key_fn(token), seq)
+            entry = self._entry_for(seq, token)
         except Exception:
             self.disable()
             self._bad_seq = seq
@@ -319,6 +339,8 @@ class _KeyIndex:
         except BaseException:
             self.disable()  # the token is ready but not indexed (see the class docstring)
             raise
+        if entry is None:
+            return True
         try:
             self._entries.add(entry)
             self._entry_of[seq] = entry
@@ -369,9 +391,10 @@ class _KeyIndex:
     def build(self, ready: "OrderedDict[int, Token]") -> bool:
         """Replace the entries with one per token in *ready*; return whether the index serves.
 
-        Keys every token in *ready* order, stopping at the first that raises (recorded in
-        `_bad_seq`), then sorts once, so a rebuild costs one sort rather than an insert per
-        token. A sort that meets incomparable keys disables the index too. The index stays
+        Keys every token in *ready* that `accept` takes, in *ready* order, stopping at the first
+        whose `accept` or key raises (recorded in `_bad_seq`), then sorts once, so a rebuild
+        costs one sort rather than an insert per token. A sort that meets incomparable keys
+        disables the index too. The index stays
         disabled until both of its structures are assigned, so an interrupt partway leaves it
         disabled and empty, never enabled and partly built.
         """
@@ -379,10 +402,12 @@ class _KeyIndex:
         entry_of: dict[int, _KeyEntry] = {}
         for seq, token in ready.items():
             try:
-                entry_of[seq] = (self.key_fn(token), seq)
+                entry = self._entry_for(seq, token)
             except Exception:
                 self._bad_seq = seq
                 return False
+            if entry is not None:
+                entry_of[seq] = entry
         try:
             entries = sorted(entry_of.values())
         except Exception:
@@ -428,11 +453,12 @@ class _KeyIndex:
     ) -> list[Token] | None:
         """Return up to *k* ready tokens in ascending key order, non-destructively.
 
-        ``None`` means "index unusable — fall back". *predicate* is applied during the walk,
-        so a token it rejects is skipped but **stays indexed** (it may satisfy a different
-        arc, or the same arc later); the walk therefore continues past it rather than
-        stopping, and a highly selective predicate degrades to a full ordered walk rather
-        than silently returning short.
+        ``None`` means "index unusable — fall back". The index holds only the tokens `accept`
+        takes, so with an `accept` the walk never meets a rejected token. *predicate*, if
+        given and not `accept` itself, is applied during the walk: a token it rejects is
+        skipped but **stays indexed** (it may satisfy a different arc, or the same arc
+        later), and the walk continues past it, so a highly selective predicate degrades to a
+        full ordered walk rather than silently returning short.
 
         The walk changes nothing, so a rejected token costs one step and an exception out of
         *predicate* leaves the index intact for the fallback path to re-derive.
@@ -446,6 +472,8 @@ class _KeyIndex:
             return None
         if k <= 0:
             return []
+        if predicate is self.accept:
+            predicate = None  # already applied at deposit
         found: list[Token] = []
         dead: list[_KeyEntry] = []
         for entry in self._entries:
@@ -914,20 +942,22 @@ class _TokenStore:
         self._key_indexes: dict[int, _KeyIndex] = {}
         self._join_indexes: dict[int, _JoinIndex] = {}
 
-    def register_key_index(self, index_id: int, key_fn: Callable[[Token], object]) -> None:
-        """Maintain a persistent `_KeyIndex`, ready tokens in ``(key, seq)`` order, for *key_fn*.
+    def register_key_index(
+        self, index_id: int, key_fn: Callable[[Token], object], accept: Callable[[Token], bool] | None = None
+    ) -> None:
+        """Maintain a persistent `_KeyIndex`, in ``(key, seq)`` order, over the ready tokens *accept* takes.
 
-        Idempotent per *index_id*: re-registering the same id with the same function is a
-        no-op, and with a *different* function rebuilds from scratch (an arc's ``key`` may
-        be reassigned after construction). Registration back-fills from the tokens already
+        Idempotent per *index_id*: re-registering the same id with the same functions is a
+        no-op, and with a *different* key or *accept* rebuilds from scratch (an arc's ``key``
+        and ``filter`` may be reassigned after construction). Registration back-fills from the tokens already
         present, so an index can be added to a non-empty place. Every path that removes a
         ready token deletes its entry at once, through one of the removal hooks listed on
         `_KeyIndex`, so the index never holds a token the place has lost.
         """
         existing = self._key_indexes.get(index_id)
-        if existing is not None and existing.key_fn is key_fn:
+        if existing is not None and existing.key_fn is key_fn and existing.accept is accept:
             return
-        index = _KeyIndex(key_fn)
+        index = _KeyIndex(key_fn, accept)
         self._key_indexes[index_id] = index
         index.build(self._ready)  # a keying failure disables the index; reads then fall back
 
@@ -1713,25 +1743,34 @@ class Place:
                 return []
             return self._store.peek_available(count, t_limit)
 
-    def register_key_index(self, index_id: int, key_fn: Callable[[Token], object]) -> None:
-        """Maintain a persistent ascending-key index over this place's ready tokens.
+    def register_key_index(
+        self, index_id: int, key_fn: Callable[[Token], object], accept: Callable[[Token], bool] | None = None
+    ) -> None:
+        """Maintain a persistent ascending-key index over the ready tokens *accept* takes.
 
-        Registered by the engine at net-build time for each [`InputArc`][cpnx.InputArc]
-        whose `key` is *certified* (see [`cpnx.certification`]) — an uncertified key is not
-        indexed, because keying happens on the deposit path where an unbounded callable
-        cannot be allowed to run. *index_id* identifies the registering arc; re-registering
-        the same id with a different function rebuilds the index, so reassigning `arc.key`
-        after construction stays correct. A disabled index can also be re-armed in place,
-        without changing the function, via [`rearm_key_index`][cpnx.Place.rearm_key_index]
-        (issue #34).
+        Registered by the engine for each [`InputArc`][cpnx.InputArc] whose `key` is
+        *certified* (see [`cpnx.certification`]), and whose `filter`, if any, is certified
+        too — an uncertified callable is not indexed, because keying happens on the deposit
+        path where an unbounded callable cannot be allowed to run. *index_id* identifies the
+        registering arc; re-registering the same id with a different key or *accept*
+        rebuilds the index, so reassigning `arc.key` or `arc.filter` after construction stays
+        correct. A disabled index can also be re-armed in place, without changing the
+        functions, via [`rearm_key_index`][cpnx.Place.rearm_key_index] (issue #34).
 
         Registration back-fills from the tokens already present, so it is safe on a
         non-empty place. This is a pure optimisation: every read through
         [`peek_by_key`][cpnx.Place.peek_by_key] can decline, and the engine then computes
         the same answer the slow way.
+
+        Args:
+            index_id: Identifies the index on this place; the engine uses `id(arc)`.
+            key_fn: The per-token sort key.
+            accept: The arc's `filter`, or `None` to index every ready token. Applied once
+                per token at deposit: a token it rejects is never keyed or stored, so its key
+                cannot fail or be compared, and reads never walk past it.
         """
         with self._lock:
-            self._store.register_key_index(index_id, key_fn)
+            self._store.register_key_index(index_id, key_fn, accept)
 
     def rearm_key_index(self, index_id: int) -> bool:
         """Re-enable a disabled key-index for *index_id* and repopulate it from the ready set.
@@ -1769,8 +1808,11 @@ class Place:
         ordering — no index registered, the index disabled itself after a keying failure,
         or the place currently holds timed (cooling) tokens the index does not cover.
 
-        *predicate* is applied at pop: a rejected token is skipped but stays indexed, and
-        the scan continues past it, so a `filter` never causes a short read.
+        The engine registers each filtered arc's index with its `filter`
+        ([`register_key_index`][cpnx.Place.register_key_index]), so the index holds only
+        accepted tokens and the read never meets a rejected one. Any other *predicate* is
+        applied during the read: a rejected token is skipped but stays indexed, and the read
+        continues past it, so a predicate never causes a short read.
         """
         with self._lock:
             if count <= 0:
