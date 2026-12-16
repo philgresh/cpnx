@@ -20,8 +20,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   firing. Deposits into a keyed place cost a sorted insert instead of a heap push, and each
   token's entry is now deleted when it leaves (below): a deposit costs about 0.4 µs more at
   1,000 tokens and 2 µs more at 100,000. The `(key, seq)` order, ties in insertion order, is
-  unchanged, as are the self-disabling on a raising or incomparable key and the rate-limited
-  re-arm. `benchmarks/bench_key_index.py` measures both sides.
+  unchanged, as are the self-disabling on a raising key and the rate-limited re-arm.
+  `benchmarks/bench_key_index.py` measures both sides.
+
+  **Incomparable keys are now met at deposit.** A sorted insert compares a new key with its
+  neighbours, wherever it sorts, so two waiting tokens whose keys cannot be compared, such as
+  `(9, None)` and `(9, 2.0)`, disable the index as soon as the second is deposited. The heap
+  met such a pair only once a read got that deep. The per-firing sort that takes over meets
+  the pair too, so an **unfiltered** keyed arc stops while both wait, even with lower keys
+  ahead of them, and reports the fault once through `on_error`. With 1,000 lower keys ahead
+  of the pair, 0.8.0 fired 975 of them and then raised `TypeError` out of
+  `drive_to_quiescence()`; now none fire. A `filter` that rejects one of the pair keeps the
+  arc firing, through the full per-firing sort (see **Fixed**), which costs more than an
+  index read: 121 ms for those 1,001 firings, against 33 ms with the index serving. Store a
+  comparable stand-in in the token itself, such as `math.inf` for a missing deadline, and
+  the index keeps serving. Compare against it with a literal (`deadline < 1e308`), not
+  `math.inf`: a `key` or `filter` that reads the `math` module does not certify, and an
+  uncertified one is never indexed.
 
 ### Fixed
 
@@ -53,7 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waiting without a deadline. A keyed read now compares no keys at all, and the sorted insert
   meets such a pair at deposit, where the index disables itself instead of raising; the arc
   falls back to its per-firing sort, which the filter keeps clear of that token. Over 150
-  random streams of that shape, 32 raised in 0.8.0 and none do now.
+  random streams of that shape, 32 raised in 0.8.0 and none do now. Without such a filter
+  the arc now stops while the pair waits (see **Changed**); a comparable stand-in such as
+  `math.inf` for `None` avoids both.
 
 ## [0.8.0] — 2026-11-13
 

@@ -63,7 +63,8 @@ class _SortedEntries:
 
     Keys need a total order. A key that orders inconsistently (NaN, or a type whose ``<`` is
     not a total order) never raises here, and removing it can fall back to a scan of the whole
-    sequence under the place lock. Bisection cannot see past such a key, so `add` keeps the
+    sequence under the place lock. A bulk removal (`remove_many`) pays for at most one such
+    scan, as a single filtering pass. Bisection cannot see past such a key, so `add` keeps the
     very last entry out of its searches and compares with it only to decide whether to go
     past it. A NaN that is still the last entry, the usual case once it is deposited, so
     misorders nothing. Once an entry lands after it, or in any other position, a NaN can
@@ -75,7 +76,10 @@ class _SortedEntries:
 
     def __init__(self, entries: "list[_KeyEntry] | None" = None) -> None:
         """Build from *entries*, which must already be sorted."""
-        entries = entries or []
+        self._load(entries or [])
+
+    def _load(self, entries: "list[_KeyEntry]") -> None:
+        """Replace the contents with *entries*, which must already be sorted."""
         self._lists = [entries[i : i + _SORTED_LOAD] for i in range(0, len(entries), _SORTED_LOAD)]
         self._maxes = [sub[-1] for sub in self._lists]
         self._len = len(entries)
@@ -124,7 +128,34 @@ class _SortedEntries:
 
     def remove(self, entry: _KeyEntry) -> None:
         """Remove *entry*, which must be present. Raises `ValueError` if it is not found."""
-        at, i = self._locate(entry)
+        found = self._bisect_locate(entry)
+        self._delete_at(*(found if found is not None else self._scan(entry)))
+
+    def remove_many(self, entries: "list[_KeyEntry]") -> None:
+        """Remove each of *entries*, which must all be present. Raises `ValueError` if one is not.
+
+        Each is found by bisection, as in `remove`. The first one bisection cannot find would
+        need a full `_scan`, and so might every one after it (NaN keys mislead bisection), so
+        that one and the rest are dropped together in a single filtering pass instead. That
+        keeps a bulk removal O(n) rather than O(n) per entry.
+        """
+        for n, entry in enumerate(entries):
+            found = self._bisect_locate(entry)
+            if found is None:
+                self._filter_out(entries[n:])
+                return
+            self._delete_at(*found)
+
+    def _filter_out(self, entries: "list[_KeyEntry]") -> None:
+        """Drop *entries*, matched by identity, in one pass over the sequence; order is kept."""
+        gone = {id(entry) for entry in entries}
+        kept = [held for held in self if id(held) not in gone]
+        if len(kept) != self._len - len(gone):
+            raise ValueError("entry not in the key index")
+        self._load(kept)
+
+    def _delete_at(self, at: int, i: int) -> None:
+        """Delete the entry at ``(sublist, index)``, keeping `_maxes` in step."""
         sub = self._lists[at]
         del sub[i]
         self._len -= 1
@@ -171,24 +202,25 @@ class _SortedEntries:
             at, i = at + 1, 0
         return None
 
-    def _locate(self, entry: _KeyEntry) -> tuple[int, int]:
-        """Return ``(sublist, index)`` of *entry*, found by bisection or else by a scan.
+    def _bisect_locate(self, entry: _KeyEntry) -> tuple[int, int] | None:
+        """Return ``(sublist, index)`` of *entry* found by bisection, or ``None`` if it is not.
 
         Bisection lands on *entry* when its key orders consistently (every certified plain
         key), or at the start of a run of entries that compare equal to it, which
-        `_find_in_ties` searches by ``seq``. A key that orders inconsistently, such as NaN, can mislead
-        bisection or make it compare incomparable entries and raise, so a scan of every entry
-        by identity backs both up.
+        `_find_in_ties` searches by ``seq``. A key that orders inconsistently, such as NaN, can
+        mislead bisection or make it compare incomparable entries and raise; then this returns
+        ``None`` and the caller falls back to `_scan`.
         """
         try:
             at, i = self._bisect(entry)
             if self._lists[at][i] is entry:
                 return at, i
-            found = self._find_in_ties(entry, (at, i))
-            if found is not None:
-                return found
-        except Exception:  # a misleading key: fall through to the scan below
-            pass
+            return self._find_in_ties(entry, (at, i))
+        except Exception:  # a misleading key: let the caller scan
+            return None
+
+    def _scan(self, entry: _KeyEntry) -> tuple[int, int]:
+        """Return ``(sublist, index)`` of *entry* by checking every entry by identity: O(n)."""
         for at, sub in enumerate(self._lists):
             for i, held in enumerate(sub):
                 if held is entry:
@@ -275,6 +307,14 @@ class _KeyIndex:
             return False
         self._entry_of[seq] = entry
         return True
+
+    def discard_many(self, seqs: Iterable[int]) -> None:
+        """Remove the entries for *seqs* that have one, as `discard` does, in one bulk removal."""
+        entries = [entry for seq in seqs if (entry := self._entry_of.pop(seq, None)) is not None]
+        try:
+            self._entries.remove_many(entries)
+        except Exception:
+            self.disable()
 
     def discard(self, seq: int) -> None:
         """Remove the entry for *seq*, if it has one; disable the index if that fails."""
@@ -1138,22 +1178,7 @@ class _TokenStore:
         if k <= 0:
             return []
         taken: list[Token] = []
-        ready_pairs = list(itertools.islice(self._ready.items(), k))
-        whole = len(ready_pairs) == len(self._ready)  # every ready token goes: clear, not delete
-        try:
-            for seq, token in ready_pairs:
-                del self._ready[seq]
-                if not whole:
-                    self._unkey(seq)  # before anything below that can raise, to stay in step
-                del self._seq_of[id(token)]  # raises for a token object deposited twice
-                taken.append(token)
-                self._unjoin(seq, token)
-        except BaseException:
-            if whole:  # some ready tokens stay: delete the entries of those that left
-                self._unkey_gone(ready_pairs)
-            raise
-        if whole:
-            self._clear_key_indexes()
+        self._take_ready(list(itertools.islice(self._ready.items(), k)), taken)
         remaining = k - len(taken)
         if remaining > 0:
             matured = self._pop_matured_cooling(t_limit, remaining)
@@ -1166,11 +1191,34 @@ class _TokenStore:
         self._reenable_join_indexes_if_empty()
         return taken
 
-    def _unkey_gone(self, pairs: list[tuple[int, Token]]) -> None:
-        """Delete the key entry of each of *pairs* (seq, token) that is no longer ready."""
-        for seq, _ in pairs:
-            if seq not in self._ready:
-                self._unkey(seq)
+    def _take_ready(self, ready_pairs: list[tuple[int, Token]], taken: list[Token]) -> None:
+        """Remove *ready_pairs* (seq, token) from the ready set into *taken*, and from every index.
+
+        Key entries go in one bulk removal after the loop (`_unkey_many`), or, when every ready
+        token goes, by clearing the key indexes. If the loop raises partway (a token object
+        deposited twice makes the `_seq_of` deletion raise), the entries of the tokens that
+        already left are deleted before the exception propagates, so each key index still
+        holds exactly the ready tokens.
+        """
+        whole = len(ready_pairs) == len(self._ready)
+        try:
+            for seq, token in ready_pairs:
+                del self._ready[seq]
+                del self._seq_of[id(token)]  # raises for a token object deposited twice
+                taken.append(token)
+                self._unjoin(seq, token)
+        except BaseException:
+            self._unkey_many([seq for seq, _ in ready_pairs if seq not in self._ready])
+            raise
+        if whole:
+            self._clear_key_indexes()
+        else:
+            self._unkey_many([seq for seq, _ in ready_pairs])
+
+    def _unkey_many(self, seqs: list[int]) -> None:
+        """Remove ready tokens that just left the store from every key index, in one bulk removal each."""
+        for index in self._key_indexes.values():
+            index.discard_many(seqs)
 
     def _clear_key_indexes(self) -> None:
         """Empty every key index, for a store that has just lost all of its ready tokens."""

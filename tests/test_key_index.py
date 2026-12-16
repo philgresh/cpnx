@@ -310,20 +310,25 @@ class TestKeyIndexStaysBounded:
     def _steady_drain(self, *, peek_every_step, drain="fifo", live=None):
         """Hold ``live`` tokens with random keys, consuming one per deposit.
 
-        Returns the place, its index, the peak index size and how many deposits did not grow
-        the index by exactly one entry, which would mean the deposit rebuilt it.
+        Returns the place, its index, the peak index size and how many times the key function
+        ran beyond once per deposit. Any rebuild re-keys every ready token, so that count is
+        zero only if nothing rebuilt the index.
         """
         live = self.LIVE if live is None else live
         rng = random.Random(0)
         place = Place("q")
-        place.register_key_index(1, lambda t: t.payload["k"])
+        keyings = 0
+
+        def counting_key(token):
+            nonlocal keyings
+            keyings += 1
+            return token.payload["k"]
+
+        place.register_key_index(1, counting_key)
         index = place._store.key_index(1)
         peak = 0
-        rebuilds = 0
         for step in range(1, self.STEPS + 1):
-            before = len(index)
             place.deposit(Token(payload={"k": rng.random()}))
-            rebuilds += len(index) != before + 1
             if step > live:
                 if drain == "fifo":
                     place.retrieve(1)
@@ -335,7 +340,7 @@ class TestKeyIndexStaysBounded:
             assert len(index) <= self._bound(live + 1)
             assert len(index) == len(place)
             peak = max(peak, len(index))
-        return place, index, peak, rebuilds
+        return place, index, peak, keyings - self.STEPS
 
     @pytest.mark.parametrize("peek_every_step", [False, True], ids=["fifo", "fifo+keyed-peeks"])
     def test_index_stays_within_a_constant_factor_of_the_place(self, peek_every_step):
@@ -350,10 +355,19 @@ class TestKeyIndexStaysBounded:
 
     @pytest.mark.parametrize("live", [100, 1], ids=["live=100", "live=1"])
     @pytest.mark.parametrize("drain", ["fifo", "specific"])
-    def test_deposits_never_rebuild(self, drain, live):
-        """A deposit adds exactly one entry: deleting entries as tokens leave needs no rebuild."""
-        _, _, _, rebuilds = self._steady_drain(peek_every_step=False, drain=drain, live=live)
-        assert rebuilds == 0
+    def test_deposits_never_rebuild(self, drain, live, monkeypatch):
+        """Each deposit keys its own token once and nothing else: no rebuild ever re-keys the place."""
+        builds: list[int] = []
+        real_build = places_module._KeyIndex.build
+
+        def counting_build(self, ready):
+            builds.append(len(ready))
+            return real_build(self, ready)
+
+        monkeypatch.setattr(places_module._KeyIndex, "build", counting_build)
+        _, _, _, extra_keyings = self._steady_drain(peek_every_step=False, drain=drain, live=live)
+        assert extra_keyings == 0
+        assert builds == [0], "only the registration, on an empty place, builds the index"
 
     def test_keyed_reads_keep_key_seq_order_after_a_long_drain(self):
         """Every live entry is kept, so reads stay in ascending ``(key, seq)`` order."""
@@ -1222,6 +1236,24 @@ class Prio:
         return self.v < other.v
 
 
+def record_full_scans(monkeypatch) -> list[str]:
+    """Record every fall-back from bisection to a whole-sequence pass in `_SortedEntries`.
+
+    `_scan` is a single removal's fall-back and `_filter_out` a bulk removal's. Both still
+    return the right answer, so only this record shows that bisection failed.
+    """
+    calls: list[str] = []
+    for name in ("_scan", "_filter_out"):
+        real = getattr(places_module._SortedEntries, name)
+
+        def spy(self, *args, _real=real, _name=name):
+            calls.append(_name)
+            return _real(self, *args)
+
+        monkeypatch.setattr(places_module._SortedEntries, name, spy)
+    return calls
+
+
 class TestTiesWithoutEq:
     """Equal keys of a type with no ``__eq__`` stay in deposit order and remove without a full scan."""
 
@@ -1257,6 +1289,7 @@ class TestTiesWithoutEq:
             return found
 
         monkeypatch.setattr(places_module._SortedEntries, "_find_in_ties", spy)
+        full_scans = record_full_scans(monkeypatch)
         rng = random.Random(1)
         live = list(tokens)
         place.retrieve(5)  # FIFO head first
@@ -1265,6 +1298,7 @@ class TestTiesWithoutEq:
             place.retrieve_specific([live.pop(rng.randrange(len(live)))])
             assert place.peek_by_key(1, len(live) + 1) == sorted(live, key=lambda t: t.payload["k"])
         assert misses == []
+        assert full_scans == [], "a removal fell back from bisection to a whole-sequence pass"
         assert searches, "some removals must land mid-run for this to mean anything"
         assert len(place._store.key_index(1)) == 0
 
@@ -1382,8 +1416,13 @@ class CountingPrio(Prio):
         return self.v < other.v
 
 
-def test_removing_mid_run_ties_costs_log_comparisons():
-    """A removal from the middle of a run of ties bisects on ``seq``, not by walking ``__lt__``."""
+def test_removing_mid_run_ties_costs_log_comparisons(monkeypatch):
+    """A removal from the middle of a run of ties bisects on ``seq``, not by walking ``__lt__``.
+
+    Few comparisons alone would also pass for the full scan, which compares nothing, so the
+    test also fails if a removal falls back to it.
+    """
+    full_scans = record_full_scans(monkeypatch)
     place = Place("q")
     place.register_key_index(1, lambda t: t.payload["k"])
     tokens = [Token(payload={"k": CountingPrio(0)}) for _ in range(5_000)]
@@ -1395,4 +1434,106 @@ def test_removing_mid_run_ties_costs_log_comparisons():
         CountingPrio.calls = 0
         place.retrieve_specific([victim])
         assert CountingPrio.calls < 64, f"{CountingPrio.calls} comparisons for one removal"
+    assert full_scans == [], "a removal fell back from bisection to a whole-sequence pass"
     assert place.peek_by_key(1, len(tokens)) == tokens
+
+
+class TestBulkRemovalWithInconsistentKeys:
+    """A bulk take pays for at most one whole-sequence pass, however many NaN keys it meets."""
+
+    def test_a_bulk_take_with_nan_keys_filters_once(self, monkeypatch):
+        rng = random.Random(4)
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        for _ in range(2_000):
+            place.deposit(Token(payload={"k": math.nan if rng.random() < 0.1 else rng.random()}))
+        full_scans = record_full_scans(monkeypatch)
+        place.retrieve(1_999)
+        index = place._store.key_index(1)
+        assert not index.disabled
+        assert full_scans.count("_scan") == 0
+        assert full_scans.count("_filter_out") <= 1
+        assert len(index) == len(place) == 1
+        assert set(index._entry_of) == set(place._store._ready)
+
+    def test_a_bulk_take_with_consistent_keys_never_filters(self, monkeypatch):
+        rng = random.Random(4)
+        place = Place("q")
+        place.register_key_index(1, lambda t: t.payload["k"])
+        for _ in range(2_000):
+            place.deposit(Token(payload={"k": rng.random()}))
+        full_scans = record_full_scans(monkeypatch)
+        place.retrieve(1_500)
+        assert full_scans == []
+        assert len(place._store.key_index(1)) == len(place) == 500
+
+    def test_remove_many_raises_for_a_missing_entry(self):
+        entries = places_module._SortedEntries()
+        for seq, key in enumerate((3.0, math.nan, 1.0)):
+            entries.add((key, seq))
+        with pytest.raises(ValueError):
+            entries.remove_many([(math.nan, 99)])
+
+
+class TestIncomparablePairBehindLowerKeys:
+    """Two waiting tokens whose keys cannot be compared stop an unfiltered keyed arc at once.
+
+    The sorted insert meets the pair as soon as the second of them is deposited, wherever the
+    pair sorts, so the index disables itself. The fallback sort then meets the same pair, so
+    an unfiltered keyed arc is unsatisfiable while both wait, even with lower keys ahead of
+    them; the selection fault is reported once through ``on_error``. A filter that rejects
+    one of the pair keeps the arc firing, through the full per-firing sort. A comparable
+    stand-in (``math.inf`` for "no deadline") keeps the index serving.
+    """
+
+    @staticmethod
+    def _net(key_filter=None):
+        net = PetriNet(max_workers=1)
+        net.add_place(Place("in"))
+        net.add_place(Place("out"))
+        errors: list[Exception] = []
+        net.on_error = lambda name, exc, tok: errors.append(exc)
+        arc = InputArc("in", key=payload_key, filter=key_filter)
+        net.add_transition(Transition("t", inputs=[arc], outputs=[OutputArc("out")], action=lambda toks: toks))
+        place = net.places["in"]
+        assert net._ensure_key_index(arc, place) is True
+        return net, arc, place, errors
+
+    def test_an_unfiltered_arc_stops_with_one_report(self):
+        net, arc, place, errors = self._net()
+        for i in range(50):
+            place.deposit(Token(payload={"k": (1, float(i))}))
+        place.deposit(Token(payload={"k": (9, None)}))
+        place.deposit(Token(payload={"k": (9, 2.0)}))
+        assert place.key_index_disabled(id(arc))
+
+        net.drive_to_quiescence(inline_actions=True)
+        assert len(net.places["out"]) == 0, "the fallback sort meets the pair too"
+        assert len(place) == 52
+        assert len(errors) == 1
+
+    def test_a_filter_that_rejects_one_of_the_pair_keeps_the_arc_firing(self):
+        net, arc, place, errors = self._net(has_deadline)
+        for i in range(50):
+            place.deposit(Token(payload={"k": (1, float(i))}))
+        waiting = Token(payload={"k": (9, None)})
+        place.deposit(waiting)
+        place.deposit(Token(payload={"k": (9, 2.0)}))
+        assert place.key_index_disabled(id(arc)), "served by the full per-firing sort instead"
+
+        net.drive_to_quiescence(inline_actions=True)
+        assert len(net.places["out"]) == 51
+        assert place.peek(len(place)) == [waiting]
+        assert errors == []
+
+    def test_a_comparable_stand_in_keeps_the_index_serving(self):
+        net, arc, place, errors = self._net()
+        for i in range(50):
+            place.deposit(Token(payload={"k": (1, float(i))}))
+        place.deposit(Token(payload={"k": (9, math.inf)}))
+        place.deposit(Token(payload={"k": (9, 2.0)}))
+        assert not place.key_index_disabled(id(arc))
+
+        net.drive_to_quiescence(inline_actions=True)
+        assert len(net.places["out"]) == 52
+        assert errors == []
