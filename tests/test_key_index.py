@@ -2534,3 +2534,94 @@ class TestOneReportPerFilterFault:
             net.deposit("in", Token(payload={"p": 2}))
             net.drive_to_quiescence(inline_actions=True)
         assert len(errors) == 1 and reruns == [1]
+
+
+def _settings() -> None:
+    """A helper function that carries a setting as an attribute, read by `under_setting`."""
+
+
+_settings.limit = 3  # type: ignore[attr-defined]
+
+
+def under_setting(token: Token) -> bool:
+    return token.payload["p"] < _settings.limit  # type: ignore[attr-defined]
+
+
+class TestFifthReviewRound:
+    def test_a_setting_stored_on_a_helper_function_is_filtered_at_read(self, monkeypatch):
+        monkeypatch.setattr(_settings, "limit", 3, raising=False)
+        net, arc = _keyed_net(under_setting)
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        for p in range(10):
+            net.deposit("in", Token(payload={"p": p}))
+        assert _drive(net) == [0, 1, 2]
+        _settings.limit = 100  # type: ignore[attr-defined]
+        assert _drive(net) == list(range(10))
+
+    def test_read_bindings_gives_up_on_a_function_with_attributes(self):
+        def helper() -> int:
+            return 1
+
+        assert read_bindings(lambda t: helper() > 0) is not None
+        helper.flag = True  # type: ignore[attr-defined]
+        assert read_bindings(lambda t: helper() > 0) is None
+        assert read_bindings(under_setting) is None
+
+    def test_shared_frozen_containers_are_walked_once(self):
+        value: object = (1, "a")
+        for _ in range(24):  # 2**24 paths through 25 objects: seconds if each path is walked
+            value = (value, value)
+        start = time.perf_counter()
+        assert is_deeply_frozen(value)
+        assert time.perf_counter() - start < 1.0
+
+    def test_an_arc_reassigned_to_an_uncertified_filter_drops_its_index(self):
+        net, arc = _keyed_net(even_filter)
+        place = net.places["in"]
+        assert net._ensure_key_index(arc, place) is True
+        assert place._store.key_index(id(arc)) is not None
+
+        state = {"seen": []}
+
+        def uncertified(token: Token) -> bool:  # reads a mutable dict, so not certified
+            state["seen"].append(1)
+            return True
+
+        arc.filter = uncertified
+        assert net._ensure_key_index(arc, place) is False
+        assert place._store.key_index(id(arc)) is None, "deposits must stop filtering for it"
+        for p in range(5):
+            net.deposit("in", Token(payload={"p": p}))
+        assert state["seen"] == []
+
+    def test_an_uncertified_filter_keeps_the_whole_pool_as_witnesses(self):
+        """As documented on `InputArc.filter`: a rejected token keeps its later fault quiet."""
+        errors: list[Exception] = []
+        state = {"calls": 0}
+
+        def uncertified_even(token: Token) -> bool:
+            state["calls"] += 1
+            return token.payload["p"] % 2 == 0
+
+        net, arc = _keyed_net(uncertified_even, errors, key=None)
+        net.deposit("in", Token(payload={"p": 1}))  # rejected for good
+        bad = Token(payload={})
+        net.deposit("in", bad)
+        _drive(net)
+        net.places["in"].retrieve_specific([bad])
+        net.deposit("in", Token(payload={"p": 2}))
+        assert _drive(net) == [2]
+        net.deposit("in", Token(payload={}))
+        _drive(net)
+        assert len(errors) == 1
+
+    def test_a_raising_filter_on_a_token_filtered_at_read_lets_the_tokens_ahead_fire(self):
+        errors: list[Exception] = []
+        net, arc = _keyed_net(even_filter, errors, key=k_key)
+        for k in range(5):
+            net.deposit("in", Token(payload={"k": k, "p": 2 * k, "job": _Job()}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        net.deposit("in", Token(payload={"k": 99, "job": _Job()}))  # keyed last; even_filter raises on it
+        net.drive_to_quiescence(inline_actions=True)
+        assert len(net.places["out"]) == 5, "the good tokens keyed ahead of it fire first"
+        assert len(errors) == 1

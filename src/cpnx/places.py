@@ -338,8 +338,9 @@ class _KeyIndex:
     (`_bad_in_accept`) when the rebuild would filter that token at read, so would not run
     `accept` on it: after something `accept` reads has been rebound (a limit of ``None``
     corrected to a number), or when the token is one filtered at read anyway. A read that
-    still meets the fault disables the index again. The rate limit applies first, so a
-    refused attempt changes nothing.
+    still meets the fault disables the index again. That check comes first in `rearm`, then
+    the rate limit, and the switch to filtering at read happens only once the rebuild is
+    due, so an attempt the rate limit refuses changes nothing.
     `accept` raising during a read does the same as at deposit: the index disables itself,
     records the token, and the read returns ``None`` so the fallback reports the fault.
 
@@ -1180,6 +1181,10 @@ class _TokenStore:
         """Stop maintaining the join index registered under *index_id*, if there is one."""
         self._join_indexes.pop(index_id, None)
 
+    def unregister_key_index(self, index_id: int) -> None:
+        """Stop maintaining the key index registered under *index_id*, if there is one."""
+        self._key_indexes.pop(index_id, None)
+
     def join_index(self, index_id: int) -> "_JoinIndex | None":
         """Return the serving join index for *index_id*, or ``None`` if absent or still disabled.
 
@@ -2006,8 +2011,9 @@ class Place:
         cooling tokens): this is specifically the state a keying failure leaves behind, which
         is reversible via [`rearm_key_index`][cpnx.Place.rearm_key_index] (issue #34). The
         engine reads it when reporting a selection fault, so the report mentions the lost
-        index only when one was actually lost: a raising key or `filter` disables it, since
-        both run at deposit, while an uncertified key or filter never has one.
+        index only when one was actually lost: a raising key or `filter` disables it, at
+        deposit or, for a token filtered at read, at read; an uncertified key or filter never
+        has one.
         """
         with self._lock:
             index = self._store.key_index(index_id)
@@ -2023,10 +2029,12 @@ class Place:
         or the place currently holds timed (cooling) tokens the index does not cover.
 
         The engine registers each filtered arc's index with its `filter`
-        ([`register_key_index`][cpnx.Place.register_key_index]), so the index holds only
-        accepted tokens and the read never meets a rejected one. Such an index answers only
-        for that filter: with any other *predicate*, or none, this returns ``None``, because
-        the tokens the filter rejected are not in it. On an index registered without a
+        ([`register_key_index`][cpnx.Place.register_key_index]). The index leaves out the
+        tokens the filter rejects at deposit, and runs the filter during the read on the ones
+        it filters at read (see `register_key_index`), so the read never returns a rejected
+        token. Such an index answers only for that filter: with any other *predicate*, or
+        none, this returns ``None``, because the tokens the filter rejected at deposit are not
+        in it. On an index registered without a
         filter, *predicate* is applied during the read: a rejected token is skipped but stays
         indexed, and the read continues past it, so a predicate never causes a short read.
         """
@@ -2060,6 +2068,16 @@ class Place:
         _check_join_depth(depth)
         with self._lock:
             self._store.register_join_index(index_id, key_fn, depth)
+
+    def unregister_key_index(self, index_id: int) -> None:
+        """Drop the key index registered under *index_id*, so deposits stop keying and filtering for it.
+
+        The engine calls this when the registering arc no longer qualifies for one: its `key` or
+        `filter` was reassigned to an uncertified callable, or its `key` to `None`. Unknown ids
+        are ignored.
+        """
+        with self._lock:
+            self._store.unregister_key_index(index_id)
 
     def unregister_join_index(self, index_id: int) -> None:
         """Drop the join index registered under *index_id*, so deposits stop keying for it.

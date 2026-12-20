@@ -289,7 +289,9 @@ class InputArc:
              sort: two incomparable keys among them (such as `(9, None)` and `(9, 2.0)`)
              stop the arc for as long as both wait, even with lower keys ahead of them.
              Use a comparable stand-in, such as `math.inf` for a missing value, stored in
-             the token, or a `filter` that rejects the odd one out. A NaN key
+             the token, or a `filter` that rejects the odd one out; the filter keeps it
+             out only when it rejects it at deposit, since a token filtered at read is
+             keyed and compared like any other. A NaN key
              (`float("nan")`, which `json.loads` accepts as `NaN`) compares false with
              everything, so it serves out of order and makes each removal of a NaN-keyed
              token scan the whole index, under the place lock; store a comparable stand-in
@@ -304,7 +306,10 @@ class InputArc:
                 construction (a non-`bool` annotation raises `TypeError`); unannotated
                 callables (including every lambda) are accepted unchecked. A filter that
                 raises makes the arc unsatisfiable rather than firing on a partial pool,
-                and reports once through `on_error` until the token it raises on leaves.
+                and reports once through `on_error` until the tokens it raises on leave.
+                That holds for a certified filter; an uncertified one is not run again to
+                find those tokens, so its report stays quiet while any token it was handed
+                is still waiting, even one it merely rejects.
                 On a keyed arc that token stops the arc as soon as it is deposited, even
                 with good tokens ahead of it, when the index filters it at deposit; when
                 the index filters it at read, the good tokens keyed ahead of it fire

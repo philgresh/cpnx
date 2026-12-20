@@ -211,6 +211,7 @@ def is_deeply_frozen(value: object) -> bool:
     listed. Iterative, so a deeply nested payload cannot exhaust the stack.
     """
     pending = [value]
+    walked: set[int] = set()  # containers already checked, so shared ones are walked once
     while pending:
         current = pending.pop()
         kind = type(current)
@@ -218,6 +219,9 @@ def is_deeply_frozen(value: object) -> bool:
             if kind in (datetime.datetime, datetime.time) and current.tzinfo is not None:  # type: ignore[attr-defined]
                 pending.append(current.tzinfo)  # type: ignore[attr-defined]
         elif kind in _FROZEN_CONTAINER_TYPES:
+            if id(current) in walked:
+                continue
+            walked.add(id(current))
             members = (
                 [*current.keys(), *current.values()]
                 if isinstance(current, _FROZEN_MAPPINGS)
@@ -295,9 +299,11 @@ def read_bindings(func: Callable) -> "tuple[Binding, ...] | None":
     happened.
 
     Returns ``None`` when a rebinding is not the only way the answer could change: when *func*,
-    or something it reaches, is neither a function nor a method of a deeply frozen object, or
-    reads a value (a global, a closure variable or a default argument) that could change in
-    place, such as a `set`.
+    or something it reaches, is neither a function nor a method of a deeply frozen object, is a
+    function carrying attributes of its own (``settings.limit`` on a helper), or reads a value (a
+    global, a closure variable or a default argument) that could change in place, such as a
+    `set`. Reassigning a function's ``__code__`` or ``__defaults__`` is undefined behaviour, as
+    rebinding a helper is (see the module docstring).
     """
     bindings: list[Binding] = []
     seen: set[int] = set()
@@ -326,16 +332,22 @@ def _function_bindings(func: types.FunctionType, bindings: list[Binding]) -> "li
 
     ``None`` if it reads a value, its default arguments included, that can change in place.
     """
+    if vars(func):
+        return None  # an attribute set on a function can change without a rebinding
     start = len(bindings)
     globals_ = func.__globals__
     bindings.extend((globals_, name, globals_.get(name, _ABSENT)) for name in sorted(_global_names(func.__code__)))
     bindings.extend((cell, None, _cell_value(cell)) for cell in func.__closure__ or ())
-    defaults = [*(func.__defaults__ or ()), *(func.__kwdefaults__ or {}).values()]
-    values = [value for _, _, value in bindings[start:]] + defaults
+    values = [value for _, _, value in bindings[start:]] + _defaults_of(func)
     followed = [value for value in values if _is_followed(value)]
     if len(followed) + sum(map(_is_fixed, values)) < len(values):
         return None
     return followed
+
+
+def _defaults_of(func: types.FunctionType) -> list[object]:
+    """*func*'s positional and keyword-only default argument values."""
+    return [*(func.__defaults__ or ()), *(func.__kwdefaults__ or {}).values()]
 
 
 def bindings_unchanged(bindings: "tuple[Binding, ...]") -> bool:

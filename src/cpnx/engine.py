@@ -3763,10 +3763,15 @@ class PetriNet:
         registered before its places are. Re-registration is a dict-lookup no-op unless
         `arc.key` or `arc.filter` has been reassigned since, in which case the index is
         rebuilt — so post-construction reassignment cannot leave a stale index being served.
+        An arc that no longer qualifies (a callable reassigned to an uncertified one, or its
+        `key` to `None`) has its index unregistered, so deposits stop running its old filter.
         """
-        if arc.key is None or not arc._key_inline_safe:  # type: ignore[attr-defined]
-            return False
-        if arc.filter is not None and not arc._filter_inline_safe:  # type: ignore[attr-defined]
+        if (arc.key is None or not arc._key_inline_safe) or (  # type: ignore[attr-defined]
+            arc.filter is not None and not arc._filter_inline_safe  # type: ignore[attr-defined]
+        ):
+            if self._key_index_arcs.pop(id(arc), None) is not None:
+                place.unregister_key_index(id(arc))  # stop it keying and filtering every deposit
+                self._key_index_disabled_arcs.discard(id(arc))
             return False
         registered = self._key_index_arcs.get(id(arc))
         if registered is None or registered[0] is not arc.key or registered[1] is not arc.filter:
@@ -5221,8 +5226,8 @@ class PetriNet:
         the index does not have. A broken key therefore reports exactly once, from one place —
         and since the index has already disabled itself by then, asking the place whether it
         did is how the report decides to carry the #34 caveat, rather than guessing from
-        certification. A `filter` fault can disable the index too, since the index runs the
-        filter at deposit.
+        certification. A `filter` fault can disable the index too, at deposit or at read,
+        since the index runs the filter at whichever of the two it filters that token.
         """
         previous = self._selection_faulted.get(fault_id)
         if previous is not None and any(token.id in previous for token in pool):

@@ -51,10 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **A `filter` that raises now stops a keyed arc as soon as the token it raises on is
   deposited**, when the index filters that token at deposit (for one filtered at read, the
   good tokens keyed ahead of it fire first, as in 0.8.0). The index runs the filter at
-  deposit, so the raise disables it, and the per-firing sort that takes over meets the same token, reports once through `on_error`, and
-  leaves the arc unsatisfiable until the token leaves, as the `InputArc.filter` docs have
-  always said. With five good tokens ahead of one the filter raises on, 0.8.0 fired the five
-  and then raised `KeyError` out of `drive_to_quiescence()`; now none fire.
+  deposit, so the raise disables it, and the per-firing sort that takes over meets the same
+  token, reports once through `on_error`, and leaves the arc unsatisfiable until the token
+  leaves, as the `InputArc.filter` docs have always said. With five good tokens ahead of one
+  the filter raises on at deposit, 0.8.0 fired the five and then raised `KeyError` out of
+  `drive_to_quiescence()`; now none fire. With a token filtered at read, the five fire and the
+  fault is then reported, not raised.
 
   **Incomparable keys among the accepted tokens are now met at deposit.** A sorted insert
   compares a new key with its neighbours, wherever it sorts, so two waiting tokens whose keys
@@ -108,8 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `drive_to_quiescence()`, skipping `on_error` and the fallback path. A typical trigger is a
   `key` of `(priority, deadline)` with a `filter` of `deadline is not None` and one token
   waiting without a deadline. A keyed read now compares no keys at all, and an arc's index
-  holds only the tokens its `filter` accepts, so the token without a deadline is never keyed
-  and never meets the others: the index keeps serving. Over 150 random streams of that shape,
+  leaves out the tokens its `filter` rejects at deposit, so the token without a deadline is
+  never keyed and never meets the others: the index keeps serving. (A token the index filters
+  at read, such as one whose payload holds a mutable object, is keyed, and such a pair then
+  disables the index while both wait.) Over 150 random streams of that shape,
   32 raised in 0.8.0 and none do now. Without such a filter the arc stops while the pair
   waits (see **Changed**); a comparable stand-in such as `math.inf` for `None` avoids that.
 
