@@ -83,7 +83,7 @@ class TestCertificationMatrix:
 
     def test_batch_triage_key_certifies(self):
         """The indexed fast path: a certified key is what the persistent (key, seq)
-        min-heap on the place can be built from."""
+        index on the place can be built from."""
         assert is_inline_safe(batch_triage.batch_triage_key) is True
 
     def test_specials_board_key_does_not_certify(self):
@@ -127,7 +127,7 @@ class TestCertificationMatrix:
 
     def test_rush_rail_pairs_a_certified_key_with_a_plain_fifo_arc(self):
         """The rail must be indexed (a certified key) and also drained another way (a FIFO
-        arc), or it no longer measures stale entries piling up in the key-index heap."""
+        arc), or it no longer measures stale entries piling up in the key index."""
         by_name = {t.name: t for t in rush_rail.transitions()}
         triage_arc = by_name["T_Rush_Triage"].inputs[1]
         runner_arc = by_name["T_Rush_Runner"].inputs[1]
@@ -200,7 +200,7 @@ class TestStationsFire:
     def test_rush_rail_stays_at_depth_and_keeps_its_index(self, runner):
         """Each arrival rings one bell and each bell makes one drink, so the rail holds its
         opening depth throughout. Its tickets must arrive untimed, or the key index declines
-        and the benchmark measures the fallback sort instead of the heap."""
+        and the benchmark measures the fallback sort instead of the index."""
         depth, arrivals = 20, 300
         with build_cafe(rush_rail=True, rush_rail_runner=runner, seed=1, max_workers=1) as net:
             fired: dict[str, int] = {}

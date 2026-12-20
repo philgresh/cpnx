@@ -1,12 +1,12 @@
 """Macro benchmark: a keyed cafe queue drained two ways at a steady depth (#93 §1).
 
-A certified `InputArc.key` is served from a `(key, seq)` min-heap on the place, and that heap
-deletes lazily: an entry goes stale when its token leaves, and is dropped only when it reaches
-the top during a keyed read. When the same place is also drained FIFO, the stale entries sit
-deep in the heap, below anything the keyed reads reach. Before #93 §1 nothing compacted the
-heap, so it grew for as long as the run lasted. In this workload about 40% of the FIFO
-consumer's tickets left a stale entry behind, each keeping its key object alive. Now each
-deposit compacts the heap if it holds more than `2 * live + 64` entries.
+A certified `InputArc.key` is served from a `(key, seq)` index on the place. The place deletes
+a token's entry whenever the token leaves, however it leaves, so the index should hold exactly
+the place's ready tokens. This benchmark checks that on a place that is also drained some
+other way, for a long time: here a FIFO consumer takes about half the tickets. An index that
+deleted lazily, dropping an entry only when a keyed read reached it, would keep a stale entry,
+and its key object, for about 40% of that consumer's tickets, and grow for as long as the run
+lasted.
 
 The workload is the 🏃 rush rail (`build_cafe(rush_rail=True)`, see
 `cafe/stations/rush_rail.py`). The rail opens with `DEPTH` tickets, and then `N` customers
@@ -14,26 +14,27 @@ arrive one per logical tick. Each arrival rings a bell that exactly one person a
 rail stays at `DEPTH` for the whole run. Two arms:
 
 - `runner`: the keyed triage barista and a FIFO expo runner share the rail, about half each.
-  This is the shape the fix is for.
-- `triage-only`: the triage barista alone. Every ticket leaves from the top of the heap, so
-  nothing goes stale. This is the control.
+  This is the shape that leaves stale entries if any removal path skips the index.
+- `triage-only`: the triage barista alone. Every ticket leaves through the keyed read. This
+  is the control.
 
 Columns:
 
 - `µs/order`: engine CPU per order, driven on the logical clock with inline actions
   (`PetriNet.drive_to_quiescence(inline_actions=True)`).
-- `heap`: entries in the rail's key-index heap after the run. The rail holds `DEPTH` tickets,
-  so anything above that is stale.
-- `heap KiB`: approximate memory held by those entries: each `(key, seq)` tuple, its key tuple
-  and the key's `created_at` float. A stale entry is often the only thing keeping its key
-  alive, so this memory is not shared with anything else. The table leaves out the heap
-  list's own pointer array.
+- `index`: entries in the rail's key index after the run. The rail holds `DEPTH` tickets, so
+  anything above that is stale.
+- `index KiB`: approximate memory held by those entries: each `(key, seq)` tuple, its key
+  tuple and the key's `created_at` float. A stale entry is often the only thing keeping its
+  key alive, so this memory is not shared with anything else. The table leaves out the
+  containers' own pointer arrays.
 
-What to read: before the fix, `heap` grows linearly with `N` in the `runner` arm. After it,
-the column stays flat near `DEPTH`, and both arms look alike. The `µs/order` column barely
-moves either way. One heap push costs `log` of the heap size, which is small next to the rest
-of a firing, so the win is memory and not speed. To compare against a checkout without the
-fix, run this script against that checkout's `src/` (see `CPNX_SRC` below).
+What to read: `index` must equal `DEPTH` in both arms, whatever `N` is. If it grows with `N`
+in the `runner` arm, some removal path leaves entries behind. The `µs/order` column should
+match between the arms: index upkeep is small next to the rest of a firing. To compare
+against another checkout, run this script against that checkout's `src/` (see `CPNX_SRC`
+below). It reads the index's entries from either a heap (`_heap`, as in 0.8.0) or a sorted
+index (`_entries`), so it works against older releases too.
 
     python benchmarks/bench_rush_rail.py
     python benchmarks/bench_rush_rail.py 10000 40000   # choose the arrival counts
@@ -79,10 +80,16 @@ def _payload(i: int) -> dict:
     }
 
 
-def _heap_bytes(heap: list) -> int:
-    """Approximate bytes held by the heap's entries, their key tuples and `created_at` floats."""
+def _index_entries(index) -> list:
+    """The index's ``(key, seq)`` entries, from a sorted index (`_entries`) or a 0.8.0 heap (`_heap`)."""
+    heap = getattr(index, "_heap", None)
+    return list(heap) if heap is not None else list(index._entries)
+
+
+def _entries_bytes(entries: list) -> int:
+    """Approximate bytes held by the entries, their key tuples and `created_at` floats."""
     total = 0
-    for entry in heap:
+    for entry in entries:
         key = entry[0]
         total += sys.getsizeof(entry) + sys.getsizeof(key)
         if isinstance(key, tuple):
@@ -91,7 +98,7 @@ def _heap_bytes(heap: list) -> int:
 
 
 def run(arrivals: int, *, runner: bool) -> tuple[float, int, int, int]:
-    """Run one rush; return (µs/order, heap entries, heap bytes, orders the runner took)."""
+    """Run one rush; return (µs/order, index entries, index bytes, orders the runner took)."""
     with build_cafe(rush_rail=True, rush_rail_runner=runner, seed=NET_SEED, max_workers=1) as net:
         for i in range(DEPTH):
             net.deposit("P_Rush_Rail", Token(payload=_payload(i)))
@@ -120,8 +127,8 @@ def run(arrivals: int, *, runner: bool) -> tuple[float, int, int, int]:
         arc = net.transitions["T_Rush_Triage"].inputs[1]
         index = rail._store.key_index(id(arc))
         assert index is not None and not index.disabled, "the rail's key index is not serving"
-        heap = index._heap
-        return wall / arrivals * 1e6, len(heap), _heap_bytes(heap), fired.get("T_Rush_Runner", 0)
+        entries = _index_entries(index)
+        return wall / arrivals * 1e6, len(entries), _entries_bytes(entries), fired.get("T_Rush_Runner", 0)
 
 
 def main() -> None:
@@ -130,14 +137,14 @@ def main() -> None:
 
     print(f"🏃 Rush rail: depth={DEPTH}, seed={NET_SEED}, max_workers=1, logical clock")
     print(f"cpnx from {Path(cpnx.__file__).resolve().parent}\n")
-    header = f"{'arm':<12}{'orders':>9}{'runner took':>13}{'µs/order':>10}{'heap':>9}{'heap KiB':>10}"
+    header = f"{'arm':<12}{'orders':>9}{'runner took':>13}{'µs/order':>10}{'index':>9}{'index KiB':>11}"
     print(header)
     print("-" * len(header))
     for arm, runner in ARMS.items():
         for n in arrivals:
             us, entries, nbytes, took = run(n, runner=runner)
-            print(f"{arm:<12}{n:>9}{took:>13}{us:>10.1f}{entries:>9}{nbytes / 1024:>10.1f}")
-    print(f"\n(the rail holds {DEPTH} tickets, so heap entries above {DEPTH} are stale)")
+            print(f"{arm:<12}{n:>9}{took:>13}{us:>10.1f}{entries:>9}{nbytes / 1024:>11.1f}")
+    print(f"\n(the rail holds {DEPTH} tickets, so index entries above {DEPTH} are stale)")
 
 
 if __name__ == "__main__":

@@ -12,23 +12,21 @@ Cafe role:
 Demonstrates:
     **A keyed place that is also drained some other way, for a long time.** The rail's
     certified [`InputArc.key`][cpnx.InputArc] is served from the place's persistent
-    `(key, seq)` min-heap, and that heap deletes lazily: a consumed ticket's entry is dropped
-    only when it reaches the top of the heap during a keyed read. The runner takes tickets in
-    FIFO order, so many of the entries it leaves behind sit deep in the heap, below anything
-    the barista's reads reach. Before [#93](https://github.com/philgresh/cpnx/issues/93) §1
-    nothing else removed them, so the heap grew for as long as the rush lasted: with the
-    rail at 100 tickets, about 40% of the runner's tickets stayed behind as a stale entry
-    holding its key object (32,095 after 160,000 orders). Now each deposit compacts the heap
-    if it holds more than `2 * live + 64` entries.
+    `(key, seq)` index, and the place deletes a ticket's entry when the ticket leaves, however
+    it leaves. The runner takes tickets in FIFO order, never through the index, so this is
+    the station that shows whether that holds: the index must stay at the rail's depth for
+    the whole rush. An index that deleted lazily, dropping an entry only when a keyed read
+    reached it, would keep a stale entry, and its key object, for about 40% of the runner's
+    tickets: 32,095 of them after 160,000 orders with the rail at 100 tickets
+    ([#93](https://github.com/philgresh/cpnx/issues/93)).
 
     Every other keyed station in the fixture stocks its queue once and drains it, so its
-    heap only ever shrinks and this cost path never shows. This station needs arrivals that
+    index only ever shrinks and this cost path never shows. This station needs arrivals that
     never stop. That is why it has a door and a bell: the door holds timed customers, so the
     logical clock lets in one per tick, and the bell is what holds the rail at a steady depth.
 
     With `runner=False` only the triage barista answers the bell. Every ticket then leaves
-    through the keyed arc, from the top of the heap, so nothing goes stale. That is the
-    control arm.
+    through the keyed arc. That is the control arm.
 
     Like every station, nothing here deposits: the benchmark stocks the rail and the door.
 """
@@ -50,7 +48,7 @@ def seat_customer(tokens: list[Token]) -> list[Token]:
         `available_at`, and its ticket would inherit that if it were kept. A keyed place that
         holds any timed token declines its index (the timed×key residual, see
         [`cafe.stations.cold_brew`][cafe.stations.cold_brew]), and then this station would
-        measure the fallback sort instead of the heap. So the ticket is reset to
+        measure the fallback sort instead of the index. So the ticket is reset to
         `AVAILABLE_NOW`. The outputs are positional: the ticket goes to the first output arc
         (the rail) and the bell to the second.
     """

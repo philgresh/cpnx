@@ -21,7 +21,7 @@ Demonstrates:
     The sharp point is that [`InputArc`][cpnx.InputArc]'s own docs tell users to certify selection
     callables on a deep place, and that advice is only half true here. Certification
     rescues a *keyed* arc, because keying happens on the `deposit()` path and certified
-    keys are what the persistent min-heap indexes —
+    keys are what the persistent key index holds —
     [`cafe.stations.batch_triage.batch_triage_key`][cafe.stations.batch_triage.batch_triage_key] is that reproducer.
     Certifying a filter removes the executor round-trip per token, but it does not remove the O(N) scan:
     `_ensure_key_index` never even looks at `_filter_inline_safe` unless `arc.key` is already set.

@@ -39,7 +39,7 @@ def cold_brew_key(token: Token) -> tuple[int, float]:
         **The timed×key residual, deliberately.** This key is perfectly ordinary and
         fully *certified* — a pure per-token closure over the token's own payload, no
         closed-over mutable state — so on any untimed place it would be served from
-        the place's persistent `(key, seq)` min-heap in O(cap log cap).
+        the place's persistent `(key, seq)` index in O(cap log cap).
 
         It is not, because the place it sits on holds cooling tokens.
         [`Place.peek_by_key`][cpnx.Place.peek_by_key] refuses to answer whenever the store has *any* cooling

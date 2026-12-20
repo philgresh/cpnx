@@ -2067,10 +2067,10 @@ class PetriNet:
         #: lock-holding enabling pass; drained and dispatched (de-duplicated) after the lock
         #: is released. A `set` so repeated exhaustions in one pass collapse to one callback.
         self._pending_exhaustions: set[str] = set()
-        #: ``id(InputArc)`` -> the ``key`` last registered as a place key-index for it.
+        #: ``id(InputArc)`` -> the ``(key, filter)`` last registered as a place key-index for it.
         #: Lets `_ensure_key_index` skip re-registering on the hot path, while still
-        #: rebuilding when an arc's ``key`` is reassigned after construction.
-        self._key_index_arcs: dict[int, Callable[[Token], object]] = {}
+        #: rebuilding when an arc's ``key`` or ``filter`` is reassigned after construction.
+        self._key_index_arcs: dict[int, tuple[Callable[[Token], object], Callable[[Token], bool] | None]] = {}
         #: Transition name -> ``{input position: (arc, place, join_key, index_id, depth)}`` for
         #: each join arc read through a place join index (see `_ensure_join_index`). Positions
         #: reading one place with one `join_key` share an index id; two transitions never do, so
@@ -2669,7 +2669,10 @@ class PetriNet:
           reassigned — `test_guard_with_resource_check`). The pre-0006 engine re-evaluated every
           guard on every scan, so such rebinding worked; caching would silently break it. Rather
           than probe exactly which callables are token-only, re-evaluate any of them each pass —
-          this costs the same as the old scan for guarded transitions and is never wrong. The
+          this costs the same as the old scan for guarded transitions and is never wrong. A
+          keyed arc's place index keeps that promise for its `filter` too: it filters a token
+          at deposit only when the answer cannot change, and otherwise at every read (see
+          `places._KeyIndex`). Its `key` stays fixed at deposit, as `InputArc.key` documents. The
           incremental win still applies fully to guard/selection-free transitions (the common
           fan-out shape, and the `bench_transition_scan` workload).
         """
@@ -3714,10 +3717,12 @@ class PetriNet:
         """Route 2 of `_materialize_pool`: up to `cap` tokens in key order, or `None` to fall back.
 
         When the read declines because the index disabled itself, the arc is recorded in
-        `_key_index_disabled_arcs` even with no selection fault to report it. A push or a
-        compaction can meet incomparable keys whose token has since left or is filtered out,
-        and then the fallback sort succeeds. Recording the arc makes that success re-arm the
-        index (`_maybe_rearm_key_index`) rather than leave the arc on the full-pool sort for good.
+        `_key_index_disabled_arcs` even with no selection fault to report it. A sorted insert
+        or a rebuild can meet incomparable keys whose token has since left, and then the
+        fallback sort succeeds. Recording the arc makes that success re-arm the index
+        (`_maybe_rearm_key_index`) rather than leave the arc on the full-pool sort for good.
+        `arc.filter` is passed as the predicate because a filtered index answers only for its
+        own filter; the index runs it on the tokens it filters at read (see `places._KeyIndex`).
         """
         ordered = place.peek_by_key(id(arc), cap, arc.filter)
         if ordered is None and id(arc) not in self._key_index_disabled_arcs and place.key_index_disabled(id(arc)):
@@ -3746,24 +3751,32 @@ class PetriNet:
 
         - the `key` must be **certified**. An uncertified key belongs on the
           timeout-bounded executor, and a `deposit()` cannot wait on that.
-        - a `filter`, if present, must also be certified — and not merely for dispatch
-          reasons. Applying an uncertified filter *after* a capped index read would be
-          wrong: the read could return `cap` tokens that the filter then rejects while
-          eligible tokens sit deeper in the index, silently under-selecting. Either the
-          filter runs at pop (so the scan continues past rejects) or the index is not used.
+        - a `filter`, if present, must also be certified. The index runs it under the place
+          lock, at deposit for a token whose answer cannot change (a rejected one is then
+          never keyed or walked past) and at every read otherwise, so it serves what a filter
+          run at every read would (see `places._KeyIndex`). Applying
+          an uncertified filter *after* a capped index read would be wrong anyway: the read
+          could return `cap` tokens that the filter then rejects while eligible tokens sit
+          deeper in the index, silently under-selecting.
 
         Registration is lazy rather than done in `add_transition`, since a transition may be
         registered before its places are. Re-registration is a dict-lookup no-op unless
-        `arc.key` has been reassigned since, in which case the index is rebuilt — so
-        post-construction reassignment cannot leave a stale ordering being served.
+        `arc.key` or `arc.filter` has been reassigned since, in which case the index is
+        rebuilt — so post-construction reassignment cannot leave a stale index being served.
+        An arc that no longer qualifies (a callable reassigned to an uncertified one, or its
+        `key` to `None`) has its index unregistered, so deposits stop running its old filter.
         """
-        if arc.key is None or not arc._key_inline_safe:  # type: ignore[attr-defined]
+        if (arc.key is None or not arc._key_inline_safe) or (  # type: ignore[attr-defined]
+            arc.filter is not None and not arc._filter_inline_safe  # type: ignore[attr-defined]
+        ):
+            if self._key_index_arcs.pop(id(arc), None) is not None:
+                place.unregister_key_index(id(arc))  # stop it keying and filtering every deposit
+                self._key_index_disabled_arcs.discard(id(arc))
             return False
-        if arc.filter is not None and not arc._filter_inline_safe:  # type: ignore[attr-defined]
-            return False
-        if self._key_index_arcs.get(id(arc)) is not arc.key:
-            place.register_key_index(id(arc), arc.key)
-            self._key_index_arcs[id(arc)] = arc.key
+        registered = self._key_index_arcs.get(id(arc))
+        if registered is None or registered[0] is not arc.key or registered[1] is not arc.filter:
+            place.register_key_index(id(arc), arc.key, arc.filter)
+            self._key_index_arcs[id(arc)] = (arc.key, arc.filter)
             self._key_index_disabled_arcs.discard(id(arc))
         return True
 
@@ -4993,14 +5006,16 @@ class PetriNet:
             return available
         fault_id = (transition_name, arc.place)
         pool = available  # the tokens the *failing stage* saw — the witnesses if it fails
+        filter_raised = arc.filter is not None  # until the filter returns
         try:
             if arc.filter is not None:
                 available = self._apply_filter(arc, available)
+                filter_raised = False
                 # Narrow the witnesses to the survivors: a token the filter rejects is not one
                 # the `key` ever saw, and a permanently-rejected one would otherwise sit in the
                 # witness set forever and mute every later fault on this arc. If the *filter*
-                # raised we never get here, so `pool` is still the pre-filter list — correct,
-                # since that is what the filter was handed.
+                # raised we never get here; a new report then narrows its witnesses to the
+                # tokens the filter raises on (`_filter_raisers`), for the same reason.
                 pool = available
             if arc.key is not None:
                 available = self._sort_by_key(arc, available)
@@ -5009,11 +5024,34 @@ class PetriNet:
             # but say so rather than merely looking disabled. Only a *raising* callable reaches
             # here — a `filter` that legitimately rejects every token returns an empty list,
             # which is an ordinary "not enabled", not an error, and stays silent.
-            self._signal_selection_failure(fault_id, exc, pool, arc)
+            narrow = None
+            if filter_raised and arc._filter_inline_safe:  # type: ignore[attr-defined]
+                narrow = functools.partial(self._filter_raisers, arc, pool)
+            self._signal_selection_failure(fault_id, exc, pool, arc, narrow)
             return None
         if id(arc) in self._key_index_disabled_arcs:
             self._maybe_rearm_key_index(arc)
         return available
+
+    @staticmethod
+    def _filter_raisers(arc: InputArc, pool: list[Token]) -> list[Token]:
+        """Every token of *pool* that the certified `arc.filter` raises on: a new report's witnesses.
+
+        Called only when a filter fault is reported, never on the polled path, so a fault costs
+        this one extra pass per report. Witnessing every token the filter raises on, rather
+        than every token it saw, keeps one fault one report while those tokens drain one by one
+        (another transition takes them), and keeps a token the filter merely rejects from
+        muting a later fault. Only a certified filter is run again: it is side-effect free and
+        never waits on the executor. An uncertified filter witnesses the whole pool, as before.
+        """
+        predicate = cast("Callable[[Token], object]", arc.filter)
+        raisers: list[Token] = []
+        for token in pool:
+            try:
+                predicate(token)
+            except Exception:
+                raisers.append(token)
+        return raisers
 
     def _maybe_rearm_key_index(self, arc: InputArc) -> None:
         """Re-arm a disabled key-index once selection succeeds again for *arc* (issue #34).
@@ -5134,7 +5172,12 @@ class PetriNet:
                 pass
 
     def _signal_selection_failure(
-        self, fault_id: tuple[str, str], exc: Exception, pool: list[Token], arc: InputArc
+        self,
+        fault_id: tuple[str, str],
+        exc: Exception,
+        pool: list[Token],
+        arc: InputArc,
+        narrow: "Callable[[], list[Token]] | None" = None,
     ) -> None:
         """Buffer a raising `InputArc.key`/`filter` for off-lock `on_error` dispatch (issue #29).
 
@@ -5149,8 +5192,11 @@ class PetriNet:
         The edge is identified by **witnesses**: the ids of the tokens the failing *stage*
         saw — which is why `_order_available` re-points `pool` after a successful filter. A
         later fault sharing any of them is the same ongoing fault; one sharing none is a new
-        event. This is deliberately not "clear the latch on the next success", which is
-        wrong in two ways that both silently break the feature:
+        event. The check runs against the whole *pool*; a new report then records as its
+        witnesses what *narrow* returns, if given and non-empty: for a certified filter that
+        raised, every token it raises on (`_filter_raisers`). This is deliberately not "clear
+        the latch on the next success", which is wrong in two ways that both silently break the
+        feature:
 
         - the place can drain below `arc.count`, so `_gather_arc_pools` bails before selection
           runs at all and a success never comes. Removing the poison token is the *most
@@ -5180,12 +5226,14 @@ class PetriNet:
         the index does not have. A broken key therefore reports exactly once, from one place —
         and since the index has already disabled itself by then, asking the place whether it
         did is how the report decides to carry the #34 caveat, rather than guessing from
-        certification (a `filter` fault never touches the index at all).
+        certification. A `filter` fault can disable the index too, at deposit or at read,
+        since the index runs the filter at whichever of the two it filters that token.
         """
         previous = self._selection_faulted.get(fault_id)
         if previous is not None and any(token.id in previous for token in pool):
             return  # the same offending tokens are still here — one ongoing fault, stay quiet
-        self._selection_faulted[fault_id] = frozenset(token.id for token in pool)
+        witnesses = (narrow() if narrow is not None else None) or pool
+        self._selection_faulted[fault_id] = frozenset(token.id for token in witnesses)
         # Only reached on a genuinely new report, so this stays off the polled fault path.
         # `.get` because the place always exists for a net that actually ran selection, but
         # direct unit-test calls to `_resolve_input_tokens` need not have registered it.
@@ -5204,9 +5252,9 @@ class PetriNet:
         nothing failed.
 
         The key-index caveat is appended only when this arc's index *actually* disabled itself
-        (recorded at signal time). It is inapplicable to a `filter` fault, which never touches
-        the index, and to an uncertified key, for which no index is ever registered — the
-        majority of reports — so making it unconditional buried the real error under advice
+        (recorded at signal time), whether a raising key or a raising `filter` did it. It is
+        inapplicable to an uncertified key or filter, for which no index is ever registered —
+        the majority of reports — so making it unconditional buried the real error under advice
         about a mechanism that was not in play.
         """
         self._flush_selector_failures()
