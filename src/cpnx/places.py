@@ -246,6 +246,16 @@ class _AcceptError(Exception):
     """Raised from `_KeyIndex._entry_for` when `accept` raised, to tell that apart from a raising key."""
 
 
+def _filtered_at_read(token: Token) -> bool:
+    """Whether a filtered key index must run its filter on *token* at every read.
+
+    True unless *token* is a plain `Token` whose payload is deeply frozen by exact type
+    (`certification.is_deeply_frozen`), so that the filter's answer for it can change only by a
+    rebinding (see `_KeyIndex`).
+    """
+    return type(token) is not Token or not is_deeply_frozen(token.payload)
+
+
 class _EverySeq:
     """A container holding every seq, for a key index whose read predicate runs on every token."""
 
@@ -325,9 +335,11 @@ class _KeyIndex:
     When `accept` or `key_fn` raised, `_bad_seq` remembers that token, and `rearm` tries no
     rebuild while it is still ready, since the rebuild would only re-key the whole ready set
     and fail on it again (the same gate as `_JoinIndex`). The exception is an `accept` fault
-    (`_bad_in_accept`) after something `accept` reads has been rebound, such as a limit of
-    ``None`` corrected to a number: the rebuild then filters every token at read, so it
-    does not run `accept` on that token, and a read that still fails disables the index again.
+    (`_bad_in_accept`) when the rebuild would filter that token at read, so would not run
+    `accept` on it: after something `accept` reads has been rebound (a limit of ``None``
+    corrected to a number), or when the token is one filtered at read anyway. A read that
+    still meets the fault disables the index again. The rate limit applies first, so a
+    refused attempt changes nothing.
     `accept` raising during a read does the same as at deposit: the index disables itself,
     records the token, and the read returns ``None`` so the fallback reports the fault.
 
@@ -406,7 +418,7 @@ class _KeyIndex:
         """
         live = False
         if self.accept is not None:
-            live = self._all_live or type(token) is not Token or not is_deeply_frozen(token.payload)
+            live = self._all_live or _filtered_at_read(token)
             if not live:
                 try:
                     accepted = self.accept(token)
@@ -542,20 +554,33 @@ class _KeyIndex:
         deposit counter): a key that raises intermittently cannot rebuild the index on every
         recovery. When the limit has not yet elapsed this returns ``False`` and a later
         success retries. While the token whose key raised is still in *ready* this returns
-        ``False`` at once, without re-keying anything, unless `accept` raised on it and has been
-        rebound since (see the class docstring). A rebuild that hits a token it still cannot key
+        ``False`` at once, without re-keying anything, unless `accept` raised on it and the
+        rebuild would filter it at read (`_rebuild_skips_accept_on`). A rebuild that hits a token it still cannot key
         re-disables the index and returns ``False``.
         """
         if not self.disabled:
             return True
-        if self._bad_seq is not None and self._bad_seq in ready:
-            if not (self._bad_in_accept and self._accept_rebound()):
-                return False
-            self._filter_at_read_from_now()
+        bad = ready.get(self._bad_seq) if self._bad_seq is not None else None
+        if bad is not None and not self._rebuild_skips_accept_on(bad):
+            return False
         if deposit_clock - self._last_build < _KEY_INDEX_REARM_MIN_DEPOSITS:
             return False
         self._last_build = deposit_clock
+        if self._watch is not None and self._accept_rebound():
+            self._filter_at_read_from_now()  # only once the rebuild is due, so a refused one loses nothing
         return self.build(ready)
+
+    def _rebuild_skips_accept_on(self, token: Token) -> bool:
+        """Whether *token*, on which `accept` raised, would not meet `accept` in a rebuild.
+
+        True when the rebuild filters it at read: every token is (`_all_live`, or something
+        `accept` reads has been rebound), or this one is (`_filtered_at_read`). Its key was never
+        at fault, so the rebuild can succeed; a read that still meets the fault disables the
+        index again.
+        """
+        if not self._bad_in_accept:
+            return False
+        return self._all_live or self._accept_rebound() or _filtered_at_read(token)
 
     def _ready_for(self, predicate: Callable[[Token], bool] | None, ready: "OrderedDict[int, Token]") -> bool:
         """Whether the index can answer a read with *predicate*, rebuilding it first if `accept` was rebound.

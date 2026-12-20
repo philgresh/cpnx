@@ -5001,17 +5001,17 @@ class PetriNet:
             return available
         fault_id = (transition_name, arc.place)
         pool = available  # the tokens the *failing stage* saw — the witnesses if it fails
-        filtered = arc.filter is None
+        filter_raised = arc.filter is not None  # until the filter returns
         try:
             if arc.filter is not None:
                 available = self._apply_filter(arc, available)
+                filter_raised = False
                 # Narrow the witnesses to the survivors: a token the filter rejects is not one
                 # the `key` ever saw, and a permanently-rejected one would otherwise sit in the
                 # witness set forever and mute every later fault on this arc. If the *filter*
-                # raised we never get here, and the handler below narrows them to the token it
-                # raised on, for the same reason.
+                # raised we never get here; a new report then narrows its witnesses to the
+                # tokens the filter raises on (`_filter_raisers`), for the same reason.
                 pool = available
-                filtered = True
             if arc.key is not None:
                 available = self._sort_by_key(arc, available)
         except Exception as exc:
@@ -5019,32 +5019,34 @@ class PetriNet:
             # but say so rather than merely looking disabled. Only a *raising* callable reaches
             # here — a `filter` that legitimately rejects every token returns an empty list,
             # which is an ordinary "not enabled", not an error, and stays silent.
-            if not filtered:  # the filter raised: witness only the token it raised on
-                pool = self._filter_culprit(arc, pool)
-            self._signal_selection_failure(fault_id, exc, pool, arc)
+            narrow = None
+            if filter_raised and arc._filter_inline_safe:  # type: ignore[attr-defined]
+                narrow = functools.partial(self._filter_raisers, arc, pool)
+            self._signal_selection_failure(fault_id, exc, pool, arc, narrow)
             return None
         if id(arc) in self._key_index_disabled_arcs:
             self._maybe_rearm_key_index(arc)
         return available
 
-    def _filter_culprit(self, arc: InputArc, pool: list[Token]) -> list[Token]:
-        """The token `arc.filter` raises on, as a one-token witness list, or *pool* if none does now.
+    @staticmethod
+    def _filter_raisers(arc: InputArc, pool: list[Token]) -> list[Token]:
+        """Every token of *pool* that the certified `arc.filter` raises on: a new report's witnesses.
 
-        A filter fault's witnesses must be the token at fault, not every token the filter saw:
-        a token the filter keeps rejecting would otherwise stay a witness for good and mute every
-        later fault on this arc, such as a second bad token arriving after the first was removed.
-        The filter is run again, in order, up to the first raise, on the error path only. A
-        filter that does not raise again (it is meant to be deterministic) keeps the whole pool.
+        Called only when a filter fault is reported, never on the polled path, so a fault costs
+        this one extra pass per report. Witnessing every token the filter raises on, rather
+        than every token it saw, keeps one fault one report while those tokens drain one by one
+        (another transition takes them), and keeps a token the filter merely rejects from
+        muting a later fault. Only a certified filter is run again: it is side-effect free and
+        never waits on the executor. An uncertified filter witnesses the whole pool, as before.
         """
+        predicate = cast("Callable[[Token], object]", arc.filter)
+        raisers: list[Token] = []
         for token in pool:
             try:
-                if arc._filter_inline_safe:  # type: ignore[attr-defined]
-                    arc.filter(token)  # type: ignore[misc]
-                else:
-                    self._eval_expression(arc.filter, token, False)
+                predicate(token)
             except Exception:
-                return [token]
-        return pool
+                raisers.append(token)
+        return raisers
 
     def _maybe_rearm_key_index(self, arc: InputArc) -> None:
         """Re-arm a disabled key-index once selection succeeds again for *arc* (issue #34).
@@ -5165,7 +5167,12 @@ class PetriNet:
                 pass
 
     def _signal_selection_failure(
-        self, fault_id: tuple[str, str], exc: Exception, pool: list[Token], arc: InputArc
+        self,
+        fault_id: tuple[str, str],
+        exc: Exception,
+        pool: list[Token],
+        arc: InputArc,
+        narrow: "Callable[[], list[Token]] | None" = None,
     ) -> None:
         """Buffer a raising `InputArc.key`/`filter` for off-lock `on_error` dispatch (issue #29).
 
@@ -5178,11 +5185,13 @@ class PetriNet:
         as the offending token sits in the place.
 
         The edge is identified by **witnesses**: the ids of the tokens the failing *stage*
-        saw — which is why `_order_available` re-points `pool` after a successful filter, and
-        narrows it to the one token a raising filter raised on (`_filter_culprit`). A
+        saw — which is why `_order_available` re-points `pool` after a successful filter. A
         later fault sharing any of them is the same ongoing fault; one sharing none is a new
-        event. This is deliberately not "clear the latch on the next success", which is
-        wrong in two ways that both silently break the feature:
+        event. The check runs against the whole *pool*; a new report then records as its
+        witnesses what *narrow* returns, if given and non-empty: for a certified filter that
+        raised, every token it raises on (`_filter_raisers`). This is deliberately not "clear
+        the latch on the next success", which is wrong in two ways that both silently break the
+        feature:
 
         - the place can drain below `arc.count`, so `_gather_arc_pools` bails before selection
           runs at all and a success never comes. Removing the poison token is the *most
@@ -5218,7 +5227,8 @@ class PetriNet:
         previous = self._selection_faulted.get(fault_id)
         if previous is not None and any(token.id in previous for token in pool):
             return  # the same offending tokens are still here — one ongoing fault, stay quiet
-        self._selection_faulted[fault_id] = frozenset(token.id for token in pool)
+        witnesses = (narrow() if narrow is not None else None) or pool
+        self._selection_faulted[fault_id] = frozenset(token.id for token in witnesses)
         # Only reached on a genuinely new report, so this stays off the polled fault path.
         # `.get` because the place always exists for a net that actually ran selection, but
         # direct unit-test calls to `_resolve_input_tokens` need not have registered it.

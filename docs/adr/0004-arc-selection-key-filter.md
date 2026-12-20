@@ -98,12 +98,12 @@ this change — do not read this ADR as claiming the perf win has landed.
 > min-heap with lazy deletion. [Issue #93](https://github.com/philgresh/cpnx/issues/93) §2
 > replaced it with a sorted sequence (`places._SortedEntries`, a two-level bucketed list,
 > stdlib-only) that the store deletes from eagerly whenever a ready token leaves. Each arc's
-> index now holds only the ready tokens its `filter` accepts, decided at deposit, so a read
-> never meets a rejected token and a rejected token's key is never computed or compared. The
-> index always holds exactly those tokens. The filter's answer is still live, as it was:
-> the index filters a token at deposit only when that answer cannot change, and otherwise
-> (a payload holding a mutable object, or a variable the filter reads rebound) at every
-> read. The heap dropped a dead
+> index now leaves out the ready tokens its `filter` rejects at deposit, so a read never
+> meets them and their keys are never computed or compared. The filter's answer is still
+> live, as it was: the index filters a token at deposit only when that answer cannot change,
+> and otherwise (a payload holding a mutable object or an enum member, or a variable the
+> filter reads rebound) keys and holds the token and filters it at every read, at 0.8.0's
+> cost. The heap dropped a dead
 > entry only when a keyed read reached it, so it kept many of the tokens consumed by
 > anything other than the keyed read: about 40% of them in `benchmarks/bench_rush_rail.py`,
 > without bound (#93 §1). The `(key, seq)` order, the self-disabling on a raising key and
@@ -117,7 +117,8 @@ this change — do not read this ADR as claiming the perf win has landed.
 > the index confirmed is the claim this ADR rests on — that per-token `key` is indexable and
 > an opaque transform is not. It changes two behaviours, both at deposit: incomparable
 > keys, above, and a `filter` that raises, which now stops the arc as soon as the token it
-> raises on is deposited, where the heap fired the good tokens ahead of it first. Otherwise
+> raises on is deposited, where the heap fired the good tokens ahead of it first (a token
+> filtered at read still behaves as it did with the heap). Otherwise
 > it changes no semantics:
 > `_order_available` still re-sorts whatever pool it receives, so the index is a selection
 > hint and never the authority on order, and it declines to an identical slow path for an

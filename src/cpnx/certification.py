@@ -64,7 +64,6 @@ import builtins
 import datetime
 import decimal
 import dis
-import enum
 import fractions
 import inspect
 import sys
@@ -172,7 +171,8 @@ def _is_immutable(value: object) -> bool:
 #: Value types whose instances cannot change, matched by **exact** type: a subclass can add
 #: mutable attributes (a `str` subclass with a flag), so it is not frozen. Beside the plain
 #: scalars these are the standard library's common immutable value types, which payloads hold
-#: often. A `datetime` or `time` also needs a frozen `tzinfo` (see `is_deeply_frozen`).
+#: often. A `datetime` or `time` also needs a frozen `tzinfo` (see `is_deeply_frozen`). Enum
+#: members are left out on purpose (see `is_deeply_frozen`).
 _FROZEN_VALUE_TYPES = frozenset(
     {
         int,
@@ -205,8 +205,10 @@ def is_deeply_frozen(value: object) -> bool:
     """Whether *value*, and everything it holds, can never change, judged by exact type.
 
     Stricter than `_is_immutable`, which certification uses and which admits subclasses of the
-    immutable types. An `enum.Enum` member counts when its value does. Iterative, so a deeply
-    nested payload cannot exhaust the stack.
+    immutable types. Instances of the user's own classes never count, enum members included: a
+    member is an ordinary object of its enum class, and either can be given an attribute, such
+    as a ``paused`` flag, that changes later. Neither do numpy scalars, whose types are not
+    listed. Iterative, so a deeply nested payload cannot exhaust the stack.
     """
     pending = [value]
     while pending:
@@ -223,8 +225,6 @@ def is_deeply_frozen(value: object) -> bool:
             )
             if not set(map(type, members)) <= _LEAF_TYPES:  # one pass in C for the common flat case
                 pending.extend(members)
-        elif isinstance(current, enum.Enum):
-            pending.append(current.value)
         else:
             return False
     return True

@@ -2195,6 +2195,21 @@ class TestWatchedFilterEdgeCases:
         names[0].halted = True
         assert _drive(net) == [1, 2, 3, 4]
 
+    def test_a_flag_on_an_enum_member_is_filtered_at_read(self):
+        """An enum member is an ordinary object: a flag set on it can flip after deposit."""
+
+        class Lane(enum.Enum):
+            A = 1
+            B = 2
+
+        Lane.A.paused = Lane.B.paused = False
+        net, arc = _keyed_net(lambda t: not t.payload["lane"].paused)
+        for p in range(6):
+            net.deposit("in", Token(payload={"p": p, "lane": Lane.A if p == 0 else Lane.B}))
+        assert net._ensure_key_index(arc, net.places["in"]) is True
+        Lane.A.paused = True
+        assert _drive(net) == [1, 2, 3, 4, 5]
+
     def test_a_token_subclass_is_filtered_at_read(self):
         net, arc = _keyed_net(lambda t: t.job.ready)
         jobs = [_Job() for _ in range(5)]
@@ -2213,10 +2228,9 @@ class TestWatchedFilterEdgeCases:
             decimal.Decimal("1.5"),
             fractions.Fraction(1, 3),
             uuid.UUID(int=7),
-            _Colour.RED,
             (1, ("a", frozenset({2}))),
         ],
-        ids=["datetime", "date", "timedelta", "Decimal", "Fraction", "UUID", "enum", "nested"],
+        ids=["datetime", "date", "timedelta", "Decimal", "Fraction", "UUID", "nested"],
     )
     def test_common_immutable_payload_values_are_filtered_at_deposit(self, value):
         place = Place("q")
@@ -2228,8 +2242,8 @@ class TestWatchedFilterEdgeCases:
 
     @pytest.mark.parametrize(
         "value",
-        [FlagStr("x"), [1], (1, _Job()), datetime.datetime(2026, 1, 1, tzinfo=_MutableTz())],
-        ids=["str-subclass", "list", "tuple-holding-an-object", "custom-tzinfo"],
+        [FlagStr("x"), [1], (1, _Job()), datetime.datetime(2026, 1, 1, tzinfo=_MutableTz()), _Colour.RED],
+        ids=["str-subclass", "list", "tuple-holding-an-object", "custom-tzinfo", "enum-member"],
     )
     def test_is_deeply_frozen_rejects_what_can_change(self, value):
         assert not is_deeply_frozen(value)
@@ -2376,7 +2390,7 @@ class TestFilterFaultsAfterTheChange:
         assert place.rearm_key_index(1) is True
         assert [t.payload["p"] for t in place.peek_by_key(1, 10, under_limit)] == [0, 1, 2, 3]
 
-    def test_a_key_fault_still_waits_for_its_token(self, monkeypatch):
+    def test_a_filter_fault_with_nothing_rebound_waits_for_its_token(self, monkeypatch):
         monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
         place = Place("q")
         place.register_key_index(1, priority_key, under_threshold)
@@ -2386,6 +2400,49 @@ class TestFilterFaultsAfterTheChange:
         index = place._store.key_index(1)
         assert index.disabled and index._bad_in_accept
         assert place.rearm_key_index(1) is False, "nothing it reads was rebound"
+
+    def test_a_key_fault_waits_for_its_token_even_after_a_rebinding(self, monkeypatch):
+        """Rebinding what the filter reads cannot fix a key that raises: the gate holds."""
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        place = Place("q")
+        place.register_key_index(1, k_key, under_threshold)
+        place.deposit(Token(payload={"p": 1, "k": 1}))
+        place.deposit(Token(payload={"p": 2}))  # accepted, then k_key raises KeyError
+        index = place._store.key_index(1)
+        assert index.disabled and not index._bad_in_accept
+        monkeypatch.setattr(sys.modules[__name__], "_THRESHOLD", 9)
+        builds = TestRebindingCost._counting_builds(monkeypatch)
+        assert place.rearm_key_index(1) is False
+        assert builds == [], "no rebuild while the token its key raised on waits"
+
+    def test_fixing_the_variable_rearms_under_the_default_rate_limit(self, monkeypatch):
+        """An attempt refused by the rate limit must not use up the rebinding."""
+        place = Place("q")
+        place.register_key_index(1, priority_key, under_limit)
+        for p in range(10):
+            place.deposit(Token(payload={"p": p}))
+        monkeypatch.setattr(sys.modules[__name__], "_LIMIT", 4)
+        assert place.rearm_key_index(1) is False, "the first rebuild is not due yet"
+        for p in range(10, 10 + places_module._KEY_INDEX_REARM_MIN_DEPOSITS):
+            place.deposit(Token(payload={"p": p}))
+            place.rearm_key_index(1)
+        assert not place._store.key_index(1).disabled
+        assert [t.payload["p"] for t in place.peek_by_key(1, 10, under_limit)] == [0, 1, 2, 3]
+
+    def test_a_token_filtered_at_read_that_raised_rearms_once_the_filter_stops(self, monkeypatch):
+        monkeypatch.setattr(places_module, "_KEY_INDEX_REARM_MIN_DEPOSITS", 0)
+        place = Place("q")
+        place.register_key_index(1, k_key, job_ready)
+        job = _Job()
+        del job.ready  # job_ready raises AttributeError at read
+        for k in range(3):
+            place.deposit(Token(payload={"k": k, "job": job if k == 0 else _Job()}))
+        assert place.peek_by_key(1, 3, job_ready) is None
+        index = place._store.key_index(1)
+        assert index.disabled and index._bad_in_accept
+        job.ready = True
+        assert place.rearm_key_index(1) is True, "the rebuild does not run the filter on that token"
+        assert len(place.peek_by_key(1, 3, job_ready)) == 3
 
 
 class TestOtherReviewFixes:
@@ -2423,3 +2480,57 @@ class TestOtherReviewFixes:
         index = place._store.key_index(1)
         place.register_key_index(1, priority_key, gate.ok)
         assert place._store.key_index(1) is index, "re-registering the same method keeps the index"
+
+
+class TestOneReportPerFilterFault:
+    """A filter that raises on many tokens reports once while those tokens drain."""
+
+    @pytest.mark.parametrize("keyed", [False, True], ids=["unkeyed", "keyed"])
+    def test_a_filter_raising_on_every_token_reports_once_while_they_drain(self, keyed):
+        errors: list[str] = []
+        net = PetriNet(max_workers=1)
+        for name in ("in", "a", "b"):
+            net.add_place(Place(name))
+        net.on_error = lambda name, exc, token: errors.append(name)
+        arc = InputArc("in", filter=under_limit, key=priority_key if keyed else None)
+        net.add_transition(Transition("filtered", inputs=[arc], outputs=[OutputArc("a")], action=lambda x: x))
+        net.add_transition(Transition("drain", inputs=[InputArc("in")], outputs=[OutputArc("b")], action=lambda x: x))
+        for p in range(50):
+            net.deposit("in", Token(payload={"p": p}))
+        net.drive_to_quiescence(inline_actions=True)
+        assert len(net.places["b"]) == 50
+        assert errors.count("filtered") == 1
+
+    def test_an_uncertified_filter_is_not_run_again_to_find_witnesses(self, monkeypatch):
+        calls: list[int] = []
+
+        def counting_filter(token: Token) -> bool:  # reads a mutable list, so not certified
+            calls.append(token.payload.get("p", -1))
+            return token.payload["p"] > 0
+
+        reruns: list[int] = []
+        real = PetriNet._filter_raisers
+        monkeypatch.setattr(
+            PetriNet, "_filter_raisers", staticmethod(lambda arc, pool: reruns.append(1) or real(arc, pool))
+        )
+        errors: list[Exception] = []
+        net, arc = _keyed_net(counting_filter, errors, key=None)
+        assert not certify(counting_filter).certified
+        net.deposit("in", Token(payload={}))
+        net.deposit("in", Token(payload={"p": 1}))
+        net.drive_to_quiescence(inline_actions=True)
+        assert len(errors) == 1 and reruns == []
+
+    def test_a_certified_filter_is_run_again_once_per_report(self, monkeypatch):
+        reruns: list[int] = []
+        real = PetriNet._filter_raisers
+        monkeypatch.setattr(
+            PetriNet, "_filter_raisers", staticmethod(lambda arc, pool: reruns.append(1) or real(arc, pool))
+        )
+        errors: list[Exception] = []
+        net, arc = _keyed_net(even_filter, errors, key=None)
+        net.deposit("in", Token(payload={}))
+        for _ in range(5):
+            net.deposit("in", Token(payload={"p": 2}))
+            net.drive_to_quiescence(inline_actions=True)
+        assert len(errors) == 1 and reruns == [1]

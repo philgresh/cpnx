@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 2,000 entries, stdlib-only). A read takes tokens from the front without meeting a
   token rejected at deposit: reading one token with 10,000 rejected ones in the place went
   from ~7,700 µs to ~0.8 µs, and a keyed drain behind 10,000 rejected tokens from ~6,300 µs to
-  ~130 µs per firing, the same as with none. Because such a token is never keyed, a `key`
-  that cannot handle it, or cannot be compared with the others, no longer disables the
-  index; until now that fell back to the per-firing sort without a word.
+  ~130 µs per firing, the same as with none. Because a token rejected at deposit is never
+  keyed, a `key` that cannot handle it, or cannot be compared with the others, no longer
+  disables the index; until now that fell back to the per-firing sort without a word. A token
+  filtered at read (below) is still keyed, as every token was.
   Deposits into a keyed place cost a sorted insert instead of a heap push, and each token's
   entry is now deleted when it leaves (below): a deposit costs about 0.4 µs more at 1,000
   tokens and 2 µs more at 100,000. The `(key, seq)` order, ties in insertion order, is
@@ -31,14 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The filter's answer stays live, as it was when every read ran it. The index filters a
   token at deposit only when its answer cannot change: a plain `Token` whose payload holds
   only immutable values, by exact type (numbers, strings, `datetime` values, `Decimal`,
-  `UUID`, enum members and frozen containers of these), read by a filter whose variables and
-  default arguments are immutable too. Any other token, such as one holding a job whose
+  `UUID` and frozen containers of these, but not enum members, numpy scalars or other
+  classes' instances), read by a filter whose variables and default arguments are immutable
+  too. Any other token, such as one holding a job whose
   `cancelled` flag flips while it waits, a `str` subclass with a flag or a `Token` subclass,
   is indexed whatever the filter says and filtered at every read, as before; so is every
   token once a variable the filter reads has been rebound, after one rebuild that reuses the
   keys the index holds. So waiting jobs still fire when an earlier one is cancelled, a token
   the filter rejected at deposit still fires once it would accept it, and a filter whose
-  limit was `None` serves from the index again once the limit is set.
+  limit was `None` serves from the index again once the limit is set. A token filtered at
+  read costs what it did in 0.8.0, so the speed-up above is for tokens filtered at deposit.
 
   `Place.register_key_index` takes the arc's filter as a new `accept` argument, and
   `Place.peek_by_key` on an index registered with one answers only for that filter (compared
@@ -46,8 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   since the tokens the filter rejected are not in it.
 
   **A `filter` that raises now stops a keyed arc as soon as the token it raises on is
-  deposited.** The index runs the filter at deposit, so the raise disables it, and the
-  per-firing sort that takes over meets the same token, reports once through `on_error`, and
+  deposited**, when the index filters that token at deposit (for one filtered at read, the
+  good tokens keyed ahead of it fire first, as in 0.8.0). The index runs the filter at
+  deposit, so the raise disables it, and the per-firing sort that takes over meets the same token, reports once through `on_error`, and
   leaves the arc unsatisfiable until the token leaves, as the `InputArc.filter` docs have
   always said. With five good tokens ahead of one the filter raises on, 0.8.0 fired the five
   and then raised `KeyError` out of `drive_to_quiescence()`; now none fire.
@@ -67,6 +71,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   indexed. The `InputArc.key` docs now say a key must order every token the filter accepts.
 
 ### Fixed
+
+- **A second fault in a certified `filter` is reported even while a token it rejects waits.**
+  A selection fault reports once and then stays quiet while any token it was seen with is
+  still in the place. A filter fault was seen with every token the filter was handed, so a
+  token the filter simply rejects, waiting for good, kept a later fault on the same arc
+  silent: after the first bad token was reported and removed, a second one stopped the arc
+  with no report. A new report from a certified filter now records only the tokens the filter
+  raises on, found with one extra pass when the report is made, so a later bad token is a new
+  report, while a filter that raises on every token still reports once as those tokens drain.
+  An uncertified filter is not run again, so its reports keep the old rule.
 
 - **A keyed place drained some other way no longer grows its key index without bound**
   ([#93](https://github.com/philgresh/cpnx/issues/93), §1). The key index deleted lazily: a
